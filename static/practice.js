@@ -3,6 +3,7 @@ document.addEventListener("DOMContentLoaded", () => {
     let progressKey = storageScope === "local" ? "study-agent-review-v1" : `study-agent-review-v1-${storageScope}`;
     const practiceButton = document.getElementById("btn-practice-current");
     const practiceCount = document.getElementById("practice-count");
+    const practiceTopic = document.getElementById("practice-topic");
     const clearScopeButton = document.getElementById("btn-clear-practice-scope");
     const scopeLabel = document.getElementById("practice-scope-label");
     const reviewCount = document.getElementById("review-count");
@@ -66,6 +67,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.addEventListener("app-show-qa", clearSelectedScope);
     practiceButton?.addEventListener("click", startPractice);
     practiceCount?.addEventListener("change", updateSelectedScope);
+    practiceTopic?.addEventListener("input", updateSelectedScope);
     document.addEventListener("app-start-practice", startPractice);
     clearScopeButton?.addEventListener("click", () => document.dispatchEvent(new CustomEvent("app-source-cleared")));
     btnLearningGenerate?.addEventListener("click", startLearningGenerate);
@@ -75,14 +77,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
     function selectedPracticeCount() {
         const count = Number(practiceCount?.value || 3);
-        return Number.isInteger(count) && count >= 1 && count <= 3 ? count : 3;
+        return Number.isInteger(count) && count >= 1 && count <= 5 ? count : 3;
     }
 
     function updateSelectedScope() {
         if (practiceButton) practiceButton.disabled = !selectedScope;
         if (clearScopeButton) clearScopeButton.disabled = !selectedScope;
+        const explicitTopic = (practiceTopic?.value || "").trim();
+        const topicSuffix = explicitTopic ? ` · Chủ đề: ${explicitTopic}` : "";
         if (scopeLabel) scopeLabel.textContent = selectedScope
-            ? `Nguồn đã chọn: ${selectedScope.title} · trang ${selectedScope.page_num}${selectedScope.source_chunk_id ? " · đoạn cụ thể" : ""}. Bộ câu hỏi giới hạn tối đa ${selectedPracticeCount()} câu.`
+            ? `Nguồn đã chọn: ${selectedScope.title} · trang ${selectedScope.page_num}${selectedScope.source_chunk_id ? " · đoạn cụ thể" : ""}${topicSuffix}. Bộ câu hỏi giới hạn tối đa ${selectedPracticeCount()} câu.`
             : "Tìm và chọn một trích đoạn bên dưới, hoặc chọn một trang từ phần Hỏi đáp.";
     }
 
@@ -372,14 +376,18 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!selectedScope || requestPending) return;
         const scope = { ...selectedScope };
         const count = selectedPracticeCount();
+        const explicitTopic = (practiceTopic?.value || "").trim();
         practiceDialog.showModal();
-        practiceSubtitle.textContent = `${scope.title} · trang ${scope.page_num}`;
+        practiceSubtitle.textContent = explicitTopic
+            ? `${scope.title} · trang ${scope.page_num} · ${explicitTopic}`
+            : `${scope.title} · trang ${scope.page_num}`;
         practiceSession = null;
         quizResults = [];
         showMessage(`Đang tạo tối đa ${count} câu từ nguồn đã chọn…`);
         requestPending = true;
         practiceButton.disabled = true;
         if (practiceCount) practiceCount.disabled = true;
+        if (practiceTopic) practiceTopic.disabled = true;
         try {
             const request = {
                 source_document_id: scope.doc_id,
@@ -387,8 +395,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 count,
             };
             if (scope.source_chunk_id) request.source_chunk_id = scope.source_chunk_id;
+            if (explicitTopic) request.topic = explicitTopic;
             practiceSession = await postJson("/api/practice/generate", request);
-            if (practiceSession) practiceSession.topic = scope.title;
+            if (practiceSession) practiceSession.topic = practiceSession.topic || explicitTopic || scope.title;
             questionIndex = 0;
             renderQuestion();
         } catch (error) {
@@ -397,6 +406,7 @@ document.addEventListener("DOMContentLoaded", () => {
             requestPending = false;
             practiceButton.disabled = !selectedScope;
             if (practiceCount) practiceCount.disabled = false;
+            if (practiceTopic) practiceTopic.disabled = false;
         }
     }
 

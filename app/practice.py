@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict
 from contextlib import closing
@@ -69,6 +70,7 @@ def build_practice_generation_prompt(
     purpose: str = "practice",
     weak_topics: Optional[list[str]] = None,
     max_passage_chars: int = 1400,
+    explicit_topic: Optional[str] = None,
 ) -> str:
     """Pure prompt producer for practice questions generation across runtime and training data."""
     source_parts = []
@@ -97,8 +99,14 @@ def build_practice_generation_prompt(
         ),
     }.get(difficulty, "")
     purpose_note = "Mục đích ôn tập củng cố kiến thức." if purpose == "review" else "Mục đích luyện tập kiến thức mới."
+    topic_note = (
+        f"Trọng tâm chủ đề bắt buộc: chỉ đặt câu hỏi về «{html.escape(explicit_topic.strip(), quote=False)}», "
+        "không tự chuyển sang khái niệm khác dù xuất hiện cùng trang hoặc đoạn nguồn."
+        if isinstance(explicit_topic, str) and explicit_topic.strip()
+        else ""
+    )
     weak_note = f"Ưu tiên kiểm tra các phần kiến thức còn yếu: {html.escape(', '.join(weak_topics[:5]), quote=False)} nếu đoạn nguồn có đề cập." if weak_topics else ""
-    guidance = " ".join(part for part in [diff_note, purpose_note, weak_note] if part)
+    guidance = " ".join(part for part in [diff_note, purpose_note, topic_note, weak_note] if part)
     max_q_words = 65 if difficulty == "hard" else 45
     max_choice_words = 20 if difficulty == "hard" else 15
     max_expl_words = 60 if difficulty == "hard" else 35
@@ -540,15 +548,24 @@ def _statement_passages(
                     "generation_evidence": sentence, "generation_kind": "statement",
                 }))
     if difficulty == "medium":
-        substantive_rel_count = sum(1 for meta, _ in candidates if meta["non_bare_relation"])
+        substantive_rel_count = sum(
+            1 for meta, _ in candidates
+            if meta["non_bare_relation"] and (not terms_cf or meta["has_topic_hit"])
+        )
         has_multisource_prose = any(
             len(re.findall(r"[.!?](?:\s|$)", str(p.get("safe_text") or p.get("text") or ""))) >= 2
             for p in passages
         )
+        topic_hit_count = sum(1 for meta, _ in candidates if meta["has_topic_hit"]) if terms_cf else 0
+        if terms_cf and topic_hit_count == 0:
+            return passages
         if substantive_rel_count < count and has_multisource_prose:
             return passages
         if substantive_rel_count >= count:
-            candidates = [item for item in candidates if item[0]["non_bare_relation"]]
+            candidates = [
+                item for item in candidates
+                if item[0]["non_bare_relation"] and (not terms_cf or item[0]["has_topic_hit"])
+            ]
     if len(candidates) < count:
         return passages
     candidates.sort(
@@ -984,6 +1001,28 @@ class PracticeService:
             if t_idx != -1:
                 return norm_p_t[t_idx:t_idx + len(norm_q_t)].strip()
 
+        # 7. Contiguous match modulo PDF soft-hyphenation across line breaks and standalone page artifacts
+        if (
+            ("-" in unesc_passage or "\u00ad" in unesc_passage or "\n" in unesc_passage or "\u2002" in unesc_passage or "\xa0" in unesc_passage)
+            and not (
+                ("..." in unesc_quote or "\u2026" in unesc_quote)
+                and "..." not in unesc_passage
+                and "\u2026" not in unesc_passage
+            )
+        ):
+            from app.mean_practice import _normalize_soft_hyphens_and_spaces, strip_page_artifact_lines
+            clean_p = _normalize_soft_hyphens_and_spaces(strip_page_artifact_lines(unesc_passage))
+            clean_q = _normalize_soft_hyphens_and_spaces(strip_page_artifact_lines(unesc_quote))
+            norm_cp_raw = re.sub(r"\s+", " ", clean_p).strip()
+            norm_cp = re.sub(r"\s+", " ", clean_p.translate(typo_map)).strip()
+            norm_cq = re.sub(r"\s+", " ", clean_q.translate(typo_map)).strip()
+            if norm_cq:
+                c_idx = norm_cp.casefold().find(norm_cq.casefold())
+                if c_idx != -1:
+                    if len(norm_cp_raw) == len(norm_cp):
+                        return norm_cp_raw[c_idx:c_idx + len(norm_cq)].strip()
+                    return norm_cp[c_idx:c_idx + len(norm_cq)].strip()
+
         return ""
 
     @classmethod
@@ -1010,7 +1049,36 @@ class PracticeService:
                 if m:
                     pos = m.start()
                 else:
-                    return ""
+                    from app.mean_practice import (
+                        _normalize_soft_hyphens_and_spaces,
+                        find_quote_span_in_raw,
+                        strip_page_artifact_lines,
+                    )
+                    clean_p = _normalize_soft_hyphens_and_spaces(strip_page_artifact_lines(unesc_passage))
+                    clean_q = _normalize_soft_hyphens_and_spaces(strip_page_artifact_lines(unesc_quote))
+                    norm_cq = re.sub(r"\s+", " ", clean_q).strip()
+                    pos_c = clean_p.casefold().find(norm_cq.casefold()) if norm_cq else -1
+                    if pos_c == -1 and norm_cq:
+                        pattern_c = re.sub(r"\\\s+", r"\\s+", re.escape(norm_cq))
+                        m_c = re.search(pattern_c, clean_p, flags=re.I)
+                        if m_c:
+                            pos_c = m_c.start()
+                            match_end_c = m_c.end()
+                        else:
+                            span_raw = find_quote_span_in_raw(clean_p, clean_q)
+                            if span_raw is None:
+                                return ""
+                            pos_c, match_end_c = span_raw
+                    elif pos_c != -1:
+                        match_end_c = pos_c + len(norm_cq)
+                    else:
+                        return ""
+                    p_start = clean_p.rfind("\n\n", 0, pos_c)
+                    p_end = clean_p.find("\n\n", match_end_c)
+                    para_start = 0 if p_start == -1 else p_start + 2
+                    para_end = len(clean_p) if p_end == -1 else p_end
+                    para = clean_p[para_start:para_end].strip()
+                    return re.sub(r"\s+", " ", para).strip()
 
         # Find paragraph boundaries in unesc_passage
         p_start = unesc_passage.rfind("\n\n", 0, pos)
@@ -1054,12 +1122,160 @@ class PracticeService:
         safe_norm = cls._normalized(str(passage.get("safe_text", "")))
         return hashlib.sha256(f"{text_norm}\0{safe_norm}".encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _stitched_page_text_for_passage(
+        passage: dict[str, Any],
+        context_passages: Optional[list[dict[str, Any]]],
+        *,
+        use_safe_text: bool = True,
+    ) -> str:
+        """Reconstruct contiguous same-source, same-page text for diagnostics while preserving boundaries."""
+        if not context_passages:
+            return ""
+        from app.mean_practice import stitch_same_page_chunks
+        doc_id = passage.get("doc_id")
+        page_num = int(passage.get("page_num", 1) or 1)
+        mat_id = str(passage.get("material_id") or "").strip() or None
+        is_priv = bool(passage.get("is_private") or mat_id)
+        stitched, _spans, page_chunks = stitch_same_page_chunks(
+            context_passages,
+            int(doc_id) if doc_id is not None else None,
+            page_num,
+            use_safe_text=use_safe_text,
+            material_id=mat_id,
+            is_private=is_priv,
+        )
+        if len(page_chunks) <= 1 or not stitched:
+            return ""
+        return stitched
+
+    @classmethod
+    def _extract_stitched_evidence_for_passage(
+        cls,
+        passage: dict[str, Any],
+        context_passages: Optional[list[dict[str, Any]]],
+        evidence_quote: str,
+        *,
+        use_safe_text: bool = True,
+    ) -> tuple[str, str]:
+        """Never credit a chunk lacking the full span; verify evidence strictly within `passage` itself."""
+        if not isinstance(passage, dict) or not evidence_quote:
+            return "", ""
+        from app.mean_practice import (
+            _normalize_pdf_column_text,
+            find_quote_spans_in_raw,
+        )
+        page_num = int(passage.get("page_num", 1) or 1)
+        target_text = str(
+            (passage.get("safe_text") if use_safe_text else passage.get("text"))
+            or passage.get("safe_text")
+            or passage.get("text")
+            or ""
+        )
+        if not target_text.strip():
+            return "", ""
+        if ("..." in evidence_quote or "\u2026" in evidence_quote) and (
+            "..." not in target_text and "\u2026" not in target_text
+        ):
+            return "", ""
+
+        ev = cls.extract_supporting_evidence(target_text, evidence_quote)
+        if ev:
+            return ev, target_text
+
+        spans = find_quote_spans_in_raw(target_text, evidence_quote, page_num=page_num)
+        if spans:
+            s0, s1 = spans[0]
+            norm_ev = _normalize_pdf_column_text(target_text[s0:s1], page_num=page_num)
+            if norm_ev:
+                return norm_ev, target_text
+        return "", ""
+
+    @staticmethod
+    def _question_matches_passage_boundary(
+        question: dict[str, Any],
+        source_info: dict[str, Any],
+        passage: dict[str, Any],
+        expected_chunk_id: int,
+        *,
+        require_explicit_source_ids: bool = False,
+        enforce_chunk_and_source_page: bool = False,
+    ) -> bool:
+        """Enforce private/source/page/filename/chunk hard anchors between a question and passage."""
+        if require_explicit_source_ids or enforce_chunk_and_source_page:
+            top_cid = question.get("source_chunk_id")
+            if top_cid is not None:
+                try:
+                    if int(top_cid) != int(expected_chunk_id):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+
+        p_is_priv = bool(passage.get("is_private") or str(passage.get("material_id") or "").strip())
+        s_is_priv = bool(source_info.get("is_private") or str(source_info.get("material_id") or "").strip())
+        if p_is_priv != s_is_priv and (s_is_priv or "is_private" in source_info or p_is_priv):
+            return False
+
+        p_mat = str(passage.get("material_id") or "").strip() or None
+        s_mat = str(source_info.get("material_id") or "").strip() or None
+        if p_is_priv:
+            if not p_mat or (s_mat is not None and s_mat != p_mat):
+                return False
+            if passage.get("doc_id") is not None or source_info.get("doc_id") is not None:
+                return False
+        else:
+            raw_p_doc = passage.get("doc_id")
+            if require_explicit_source_ids:
+                p_doc = int(raw_p_doc) if raw_p_doc is not None else 0
+                try:
+                    s_doc = int(source_info.get("doc_id", -1))
+                except (TypeError, ValueError):
+                    return False
+                if s_doc != p_doc:
+                    return False
+            elif source_info.get("doc_id") is not None and raw_p_doc is not None:
+                try:
+                    if int(source_info["doc_id"]) != int(raw_p_doc):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+
+        p_page = int(passage.get("page_num", 1) or 1)
+        if require_explicit_source_ids:
+            try:
+                if int(source_info.get("page_num", -1)) != p_page:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif enforce_chunk_and_source_page and source_info.get("page_num") is not None and passage.get("page_num") is not None:
+            try:
+                if int(source_info["page_num"]) != int(passage["page_num"]):
+                    return False
+            except (TypeError, ValueError):
+                return False
+
+        top_page = question.get("page_num")
+        if top_page is not None:
+            try:
+                if int(top_page) != p_page:
+                    return False
+            except (TypeError, ValueError):
+                return False
+
+        s_fn = unicodedata.normalize("NFC", str(source_info.get("filename") or "").strip())
+        p_fn = unicodedata.normalize("NFC", str(passage.get("filename") or "").strip())
+        if s_fn and p_fn and s_fn != p_fn:
+            return False
+        return True
+
     def _validate_bank_question(
         self,
         question: dict[str, Any],
         passage_by_id: dict[int, dict[str, Any]],
         chunk_hashes: dict[str, Any],
         current_hashes: dict[int, str],
+        *,
+        context_passages: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[dict[str, Any]]:
         """Re-verify structural and source-grounding invariants for a persisted bank item."""
         if not isinstance(question, dict):
@@ -1077,20 +1293,25 @@ class PracticeService:
         expected_hash = current_hashes.get(chunk_id)
         if not expected_hash or chunk_hashes.get(str(chunk_id)) != expected_hash:
             return None
-
-        doc_id_for_source = int(passage.get("doc_id", 0))
-        page_num_for_source = int(passage.get("page_num", 1))
-        try:
-            stored_doc_id = int(source_info.get("doc_id", -1))
-            stored_page_num = int(source_info.get("page_num", -1))
-        except (TypeError, ValueError):
+        if not self._question_matches_passage_boundary(
+            question,
+            source_info,
+            passage,
+            chunk_id,
+            require_explicit_source_ids=True,
+        ):
             return None
-        if stored_doc_id != doc_id_for_source or stored_page_num != page_num_for_source:
-            return None
+        passage_is_priv = bool(passage.get("is_private") or str(passage.get("material_id") or "").strip())
+        passage_mat_id = str(passage.get("material_id") or "").strip() or None
+        raw_doc_id = passage.get("doc_id")
+        doc_id_for_source: Optional[int] = None if passage_is_priv else (int(raw_doc_id) if raw_doc_id is not None else 0)
+        page_num_for_source = int(passage.get("page_num", 1) or 1)
 
         q_text = str(question.get("question", "")).strip()
         expl = str(question.get("explanation", "")).strip()
-        quote = str(question.get("evidence_quote") or source_info.get("snippet") or "").strip()
+        ev_raw = question.get("evidence_quote")
+        snip_raw = source_info.get("snippet")
+        quote = str(ev_raw or snip_raw or "").strip()
         if len(q_text) < 12 or len(q_text) > 600 or not expl or len(expl) > 1200 or len(quote) < 20:
             return None
 
@@ -1118,7 +1339,12 @@ class PracticeService:
             return None
 
         passage_text = passage.get("safe_text", "")
+        scope_ctx = context_passages if context_passages is not None else list(passage_by_id.values())
         supporting_source = self.extract_supporting_evidence(passage_text, quote)
+        if not supporting_source:
+            supporting_source, _ = self._extract_stitched_evidence_for_passage(
+                passage, scope_ctx, quote, use_safe_text=True
+            )
         if not supporting_source:
             return None
         is_cloze = question.get("format") == "source_cloze"
@@ -1133,26 +1359,41 @@ class PracticeService:
                 return None
         if unestablished_exponent_words(supporting_source, q_text, expl):
             return None
+        from app.mean_practice import is_sample_mean_question, verify_sample_mean_question
+        if is_sample_mean_question(question):
+            mean_ok, _ = verify_sample_mean_question(
+                question,
+                passage_text,
+                context_passages=context_passages if context_passages is not None else list(passage_by_id.values()),
+                searcher=self.searcher,
+                document_lookup=self.document_lookup,
+            )
+            if not mean_ok:
+                return None
 
         source_filename = str(passage.get("filename", ""))
         doc_record = self.document_lookup.document(doc_id_for_source) if doc_id_for_source else None
+        source_payload: dict[str, Any] = {
+            "doc_id": doc_id_for_source,
+            "chunk_id": chunk_id,
+            "title": str(passage.get("book_title") or (doc_record.get("clean_title") if doc_record else None) or source_filename),
+            "page_num": page_num_for_source,
+            "snippet": quote,
+            "pdf_url": (
+                f"/api/documents/{doc_id_for_source}/pdf#page={page_num_for_source}"
+                if doc_id_for_source and self.document_lookup.pdf_path(source_filename) else None
+            ),
+        }
+        if passage_is_priv and passage_mat_id:
+            source_payload["is_private"] = True
+            source_payload["material_id"] = passage_mat_id
         result = {
             "id": "",
             "question": q_text,
             "choices": choices,
             "answer": ans,
             "explanation": expl,
-            "source": {
-                "doc_id": doc_id_for_source,
-                "chunk_id": chunk_id,
-                "title": str(passage.get("book_title") or (doc_record.get("clean_title") if doc_record else None) or source_filename),
-                "page_num": page_num_for_source,
-                "snippet": quote,
-                "pdf_url": (
-                    f"/api/documents/{doc_id_for_source}/pdf#page={page_num_for_source}"
-                    if self.document_lookup.pdf_path(source_filename) else None
-                ),
-            },
+            "source": source_payload,
         }
         if is_cloze:
             result["format"] = "source_cloze"
@@ -1161,10 +1402,86 @@ class PracticeService:
         return result
 
     @staticmethod
+    def _bank_question_matches_explicit_topic(
+        question: dict[str, Any],
+        stored_topic: str,
+        bank_meta: dict[str, Any],
+        explicit_topic: str,
+    ) -> bool:
+        from app.mean_practice import is_sample_mean_question, topic_matches_sample_mean
+
+        norm_explicit = PracticeService._normalized(explicit_topic)
+        if not norm_explicit:
+            return True
+        is_mean_q = is_sample_mean_question(question)
+        asks_mean = topic_matches_sample_mean(explicit_topic)
+        if is_mean_q != asks_mean:
+            if not asks_mean:
+                return False
+        stored_explicit = str(bank_meta.get("explicit_topic") or "").strip()
+        if stored_explicit and PracticeService._normalized(stored_explicit) == norm_explicit:
+            return True
+        haystack = PracticeService._normalized(
+            " ".join([
+                stored_topic or "",
+                str(question.get("question") or ""),
+                str(question.get("explanation") or ""),
+                str((question.get("source") or {}).get("snippet") or question.get("evidence_quote") or ""),
+            ])
+        )
+        if asks_mean:
+            return is_mean_q or topic_matches_sample_mean(haystack)
+        if norm_explicit in haystack:
+            return True
+        tokens = [tok for tok in re.findall(r"[^\W_]+", norm_explicit) if len(tok) >= 3]
+        return bool(tokens) and all(tok in haystack for tok in tokens)
+
+    def _collect_historical_used_questions(
+        self,
+        chunk_ids: list[int],
+    ) -> list[str]:
+        """Collect previously emitted question stems referencing target chunks to avoid repeats on fresh sessions."""
+        if not chunk_ids:
+            return []
+        target_ids = {int(cid) for cid in chunk_ids}
+        stems: list[str] = []
+        seen: set[str] = set()
+        try:
+            with closing(self._db_connection()) as conn:
+                rows = conn.execute(
+                    "SELECT questions_json FROM practice_sessions ORDER BY created_at DESC LIMIT 200"
+                ).fetchall()
+        except Exception:
+            return []
+        for row in rows:
+            try:
+                stored_questions = json.loads(row["questions_json"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(stored_questions, list):
+                continue
+            for q in stored_questions:
+                if not isinstance(q, dict):
+                    continue
+                src = q.get("source") or {}
+                try:
+                    cid = int(src.get("chunk_id"))
+                except (TypeError, ValueError):
+                    continue
+                if cid not in target_ids:
+                    continue
+                stem = str(q.get("question") or "").strip()
+                norm_stem = self._normalized(stem)
+                if stem and norm_stem not in seen:
+                    seen.add(norm_stem)
+                    stems.append(stem)
+        return stems
+
+    @staticmethod
     def _query_verified_bank_rows(conn: sqlite3.Connection, difficulty: str) -> list[sqlite3.Row]:
         return conn.execute(
             """
-            SELECT questions_json, answers_json, metadata_json
+            SELECT topic, questions_json, answers_json, metadata_json
             FROM practice_sessions
             WHERE difficulty = ? AND processing_level = 'careful'
             ORDER BY created_at DESC
@@ -1181,6 +1498,8 @@ class PracticeService:
         model: str,
         difficulty: str,
         enforce_difficulty: bool,
+        explicit_topic: Optional[str] = None,
+        context_passages: Optional[list[dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
         """Collect persisted verified questions matching current passage hashes."""
         current_hashes = {
@@ -1240,11 +1559,24 @@ class PracticeService:
                 if not isinstance(stored_answers, dict):
                     stored_answers = {}
 
+                stored_topic = str(row["topic"] or "") if "topic" in row.keys() else ""
                 for stored in stored_questions:
                     validated = self._validate_bank_question(
-                        stored, passage_by_id, chunk_hashes, current_hashes
+                        stored,
+                        passage_by_id,
+                        chunk_hashes,
+                        current_hashes,
+                        context_passages=context_passages,
                     )
                     if validated is None:
+                        continue
+                    if (
+                        isinstance(explicit_topic, str)
+                        and explicit_topic.strip()
+                        and not self._bank_question_matches_explicit_topic(
+                            validated, stored_topic, bank_meta, explicit_topic
+                        )
+                    ):
                         continue
                     if is_primary and str(stored.get("id", "")) in stored_answers:
                         answered_question_keys.add(self._normalized(validated["question"]))
@@ -1409,6 +1741,10 @@ class PracticeService:
         retry_hint: Optional[str] = None,
         topic: Optional[str] = None,
         used_chunk_ids: Optional[set[Any]] = None,
+        explicit_topic: Optional[str] = None,
+        exclude_answers: Optional[set[str]] = None,
+        context_passages: Optional[list[dict]] = None,
+        historical_exclude_questions: Optional[list[str]] = None,
     ) -> str:
         # The model uses small request-local handles. Only the server resolves
         # them to database IDs; unrecognized handles never acquire a source.
@@ -1417,6 +1753,7 @@ class PracticeService:
                 source_bayes_proposals,
                 source_conditional_prob_proposals,
                 source_derivative_proposals,
+                source_sample_mean_proposals,
             )
             proposals = source_bayes_proposals(
                 passages, count, exclude_questions=exclude_questions
@@ -1428,6 +1765,20 @@ class PracticeService:
             )
             if cond_proposals is not None:
                 return json.dumps({"questions": cond_proposals}, ensure_ascii=False)
+            mean_proposals = source_sample_mean_proposals(
+                passages,
+                count,
+                exclude_questions=exclude_questions,
+                historical_exclude_questions=historical_exclude_questions,
+                exclude_answers=exclude_answers,
+                topic=topic,
+                explicit_topic=explicit_topic,
+                context_passages=context_passages,
+                searcher=self.searcher,
+                document_lookup=self.document_lookup,
+            )
+            if mean_proposals:
+                return json.dumps({"questions": mean_proposals}, ensure_ascii=False)
             if 1 <= count <= 3:
                 from app.model_resolver import is_mlx_model
                 if is_mlx_model(model):
@@ -1506,7 +1857,7 @@ class PracticeService:
                 and (not exclude_questions or attempt_offset > 0 or exclude_quotes)
             ):
                 topic_terms_list = [
-                    w for w in re.findall(r"\w+", self._normalized(topic or ""))
+                    w for w in re.findall(r"\w+", self._normalized(explicit_topic or topic or ""))
                     if len(w) >= 2
                 ]
                 planned = _statement_passages(
@@ -1555,6 +1906,7 @@ class PracticeService:
             purpose=purpose,
             weak_topics=weak_topics,
             max_passage_chars=self.MAX_PASSAGE_CHARS,
+            **({"explicit_topic": explicit_topic} if isinstance(explicit_topic, str) and explicit_topic.strip() else {}),
         )
         if require_count:
             evidence_kind = "ví dụ có lời giải" if worked_examples else "phát biểu trọn câu để đề xuất câu hỏi; đây chưa phải xác nhận nguồn đủ điều kiện"
@@ -1575,8 +1927,14 @@ class PracticeService:
                     f"Đề xuất câu trắc nghiệm tiếng Việt ở mức {difficulty}, mỗi passage một câu, áp dụng hoặc phân biệt một quan hệ/điều kiện được nêu rõ trong đoạn trích. "
                 )
             handles_stmt = ", ".join(str(index) for index in range(1, len(passages) + 1))
+            stmt_topic_note = (
+                f"Trọng tâm chủ đề bắt buộc: chỉ hỏi về «{html.escape(explicit_topic.strip(), quote=False)}». "
+                if isinstance(explicit_topic, str) and explicit_topic.strip()
+                else ""
+            )
             user = (
                 task_line
+                + stmt_topic_note
                 + "Question bắt đầu chính xác bằng 'Theo đoạn trích, '; question, choices và explanation đều viết tiếng Việt. Không biến nhận định tác giả thành sự thật phổ quát. "
                 "Chỉ dùng kiến thức trong trích dẫn; không thêm thuật ngữ, quy tắc hay bối cảnh cần kiến thức ngoài nguồn. "
                 "Giữ nguyên some/may/một số/có thể và các điều kiện. Không đặt câu hỏi nguyên nhân: vì sao/tại sao/lý do gì; and/và không phải bởi vì. "
@@ -2230,6 +2588,7 @@ class PracticeService:
         stop_after: Optional[int] = None,
         study_material_review: bool = False,
         reject_reasons_out: Optional[set[str]] = None,
+        context_passages: Optional[list[dict]] = None,
     ) -> list[dict]:
         """Run a second source check; this is a quality filter, not a human accuracy guarantee."""
         started = time.monotonic()
@@ -2272,9 +2631,27 @@ class PracticeService:
             passage = passages.get(chunk_id)
             if not passage:
                 continue
+            from app.mean_practice import is_sample_mean_question
+            if not self._question_matches_passage_boundary(
+                question,
+                source_info,
+                passage,
+                int(chunk_id),
+                require_explicit_source_ids=False,
+                enforce_chunk_and_source_page=is_sample_mean_question(question),
+            ):
+                continue
             passage_text = passage.get("safe_text", "")
             evidence_quote = question.get("evidence_quote") or source_info.get("snippet", "")
-            supporting_source = self.extract_supporting_evidence(passage_text, evidence_quote)
+            active_verify_text = passage_text
+            supporting_source = self.extract_supporting_evidence(active_verify_text, evidence_quote)
+            if not supporting_source:
+                stitched_ev, stitched_safe = self._extract_stitched_evidence_for_passage(
+                    passage, context_passages, evidence_quote, use_safe_text=True
+                )
+                if stitched_ev:
+                    supporting_source = stitched_ev
+                    active_verify_text = stitched_safe
             if not supporting_source:
                 # Fail closed on an unbound citation; don't trust the quote as fallback
                 continue
@@ -2299,7 +2676,19 @@ class PracticeService:
                                            question.get("explanation", "")):
                 logger.info("Practice rejected candidate with unestablished exponent notation")
                 continue
-            surrounding_context = self.extract_surrounding_context(passage_text, evidence_quote)
+            from app.mean_practice import is_sample_mean_question, verify_sample_mean_question
+            if is_sample_mean_question(question):
+                mean_ok, mean_reason = verify_sample_mean_question(
+                    question,
+                    passage_text,
+                    context_passages=context_passages if context_passages is not None else list(passages.values()),
+                    searcher=self.searcher,
+                    document_lookup=self.document_lookup,
+                )
+                if not mean_ok:
+                    logger.info("Practice rejected sample-mean candidate (%s)", mean_reason)
+                    continue
+            surrounding_context = self.extract_surrounding_context(active_verify_text, evidence_quote)
             if (
                 surrounding_context
                 and surrounding_context != supporting_source
@@ -2307,16 +2696,23 @@ class PracticeService:
             ):
                 if len(surrounding_context) > 650 and native_review:
                     idx_ctx = surrounding_context.casefold().find(supporting_source.casefold())
+                    match_span_len = len(supporting_source)
+                    if idx_ctx == -1:
+                        from app.mean_practice import find_quote_span_in_raw
+                        ctx_span = find_quote_span_in_raw(surrounding_context, supporting_source)
+                        if ctx_span is not None:
+                            idx_ctx = ctx_span[0]
+                            match_span_len = ctx_span[1] - ctx_span[0]
                     if idx_ctx != -1:
-                        half_pad = max(80, (650 - len(supporting_source)) // 2)
+                        half_pad = max(80, (650 - match_span_len) // 2)
                         c_start = max(0, idx_ctx - half_pad)
-                        c_end = min(len(surrounding_context), idx_ctx + len(supporting_source) + half_pad)
+                        c_end = min(len(surrounding_context), idx_ctx + match_span_len + half_pad)
                         if c_start > 0:
                             ws = surrounding_context.find(" ", c_start)
                             if 0 < ws < idx_ctx:
                                 c_start = ws + 1
                         if c_end < len(surrounding_context):
-                            we = surrounding_context.rfind(" ", idx_ctx + len(supporting_source), c_end)
+                            we = surrounding_context.rfind(" ", idx_ctx + match_span_len, c_end)
                             if we > idx_ctx:
                                 c_end = we
                         surrounding_context = surrounding_context[c_start:c_end].strip()
@@ -2343,7 +2739,7 @@ class PracticeService:
             and len(review) > 1
             and getattr(self._chat_complete, "__func__", None) is PracticeService._chat_complete
         )
-        if (native_review and stop_after is not None and len(review) == 4) or split_hard_single:
+        if (native_review and (len(review) > 4 or (stop_after is not None and len(review) == 4))) or split_hard_single:
             verified = []
             seen = set()
             from app.trained_client import native_review_session
@@ -2352,7 +2748,7 @@ class PracticeService:
                 groups = (
                     [[c] for c in candidates]
                     if split_hard_single
-                    else (candidates[:3], candidates[3:])
+                    else [candidates[i:i + 3] for i in range(0, len(candidates), 3)]
                 )
                 for group in groups:
                     if stop_after is not None and len(verified) >= stop_after:
@@ -2363,6 +2759,16 @@ class PracticeService:
                             break
                         raise TimeoutError("Practice review exhausted the shared deadline")
                     try:
+                        import inspect as _inspect_split
+                        _v_params = _inspect_split.signature(self._verify_questions).parameters
+                        _ctx_kw = (
+                            {"context_passages": context_passages}
+                            if context_passages is not None and (
+                                "context_passages" in _v_params
+                                or any(p.kind == _inspect_split.Parameter.VAR_KEYWORD for p in _v_params.values())
+                            )
+                            else {}
+                        )
                         accepted = self._verify_questions(
                             group,
                             passages,
@@ -2371,6 +2777,7 @@ class PracticeService:
                             remaining,
                             study_material_review=study_material_review,
                             reject_reasons_out=reject_reasons_out,
+                            **_ctx_kw,
                         )
                         for question in accepted:
                             choices = question.get('choices') or []
@@ -2580,6 +2987,8 @@ class PracticeService:
         topic: Optional[str] = None,
         reuse_verified_bank: Optional[bool] = None,
         on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
+        explicit_topic: Optional[str] = None,
+        context_passages: Optional[list[dict]] = None,
     ) -> dict[str, Any]:
         if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 10:
             raise PracticeGenerationError("Số câu phải là số nguyên từ 1 đến 10.")
@@ -2623,7 +3032,14 @@ class PracticeService:
         pdf_path_cache: dict[str, Any] = {}
 
         def _source_for_passage(pas: dict, chunk_id: int, quote: str) -> dict[str, Any]:
-            doc_id_for_source = int(pas.get("doc_id", 0))
+            is_priv = bool(pas.get("is_private") or str(pas.get("material_id") or "").strip())
+            mat_id = str(pas.get("material_id") or "").strip() or None
+            raw_doc_id = pas.get("doc_id")
+            doc_id_for_source: Optional[int] = (
+                (int(raw_doc_id) if raw_doc_id is not None else None)
+                if is_priv
+                else int(raw_doc_id if raw_doc_id is not None else 0)
+            )
             source_filename = str(pas.get("filename", ""))
             if doc_id_for_source and doc_id_for_source not in doc_record_cache:
                 doc_record_cache[doc_id_for_source] = self.document_lookup.document(doc_id_for_source)
@@ -2632,17 +3048,21 @@ class PracticeService:
                 pdf_path_cache[source_filename] = (
                     self.document_lookup.pdf_path(source_filename) if source_filename else None
                 )
-            return {
+            source_payload: dict[str, Any] = {
                 "doc_id": doc_id_for_source,
                 "chunk_id": chunk_id,
                 "title": str(pas.get("book_title") or (doc_record.get("clean_title") if doc_record else None) or source_filename),
-                "page_num": int(pas.get("page_num", 1)),
+                "page_num": int(pas.get("page_num", 1) or 1),
                 "snippet": quote,
                 "pdf_url": (
-                    f"/api/documents/{doc_id_for_source}/pdf#page={int(pas.get('page_num', 1))}"
-                    if pdf_path_cache[source_filename] else None
+                    f"/api/documents/{doc_id_for_source}/pdf#page={int(pas.get('page_num', 1) or 1)}"
+                    if doc_id_for_source and pdf_path_cache[source_filename] else None
                 ),
             }
+            if is_priv and mat_id:
+                source_payload["is_private"] = True
+                source_payload["material_id"] = mat_id
+            return source_payload
 
         def _build_questions_from_raw(raw_response: str, limit: int = count) -> list[dict]:
             try:
@@ -2670,12 +3090,21 @@ class PracticeService:
                 if not expl or len(expl) > 1200 or len(quote) < 20:
                     continue
                 pas_text = pas.get("text", "")
-                if self._normalized(quote) not in self._normalized(pas_text):
-                    continue
+                bound_pas_text = pas_text
+                scope_build_ctx = context_passages if context_passages is not None else list(passage_by_id.values())
+                if not self.extract_supporting_evidence(pas_text, quote):
+                    stitched_ev, stitched_raw = self._extract_stitched_evidence_for_passage(
+                        pas, scope_build_ctx, quote, use_safe_text=False
+                    )
+                    if stitched_ev:
+                        bound_pas_text = stitched_raw
+                    else:
+                        continue
                 from app.model_resolver import is_mlx_model as _is_mlx_quote_fill
-                if _is_mlx_quote_fill(model):
+                from app.mean_practice import _has_mean_formula_components
+                if _is_mlx_quote_fill(model) and not _has_mean_formula_components(quote):
                     quote = self._complete_clipped_sentence_quote(
-                        pas_text, quote, max_chars=(420 if difficulty == "hard" else 240)
+                        bound_pas_text, quote, max_chars=(420 if difficulty == "hard" else 240)
                     )
 
                 ch_data = candidate.get("choices")
@@ -2715,6 +3144,35 @@ class PracticeService:
             return valid
 
         should_use_bank = self._enable_verified_bank if reuse_verified_bank is None else bool(reuse_verified_bank)
+        from app.mean_practice import (
+            diagnose_sample_mean_source_issue,
+            inspect_passage_review_binding,
+            is_sample_mean_question,
+        )
+        if context_passages is not None and callable(attach_quality):
+            attach_quality(context_passages)
+        review_binding_errors: list[str] = []
+        for p_item in passage_by_id.values():
+            ok_bind, bind_err, _ = inspect_passage_review_binding(
+                p_item,
+                searcher=self.searcher,
+                document_lookup=self.document_lookup,
+            )
+            if not ok_bind and bind_err and (
+                bind_err.startswith(("unverified_page_state", "unverified_passage_state", "missing_corpus_source_page_review",
+                                     "source_version_hash_mismatch", "reviewed_chunks_hash_mismatch", "chunk_text_version_mismatch",
+                                     "missing_review_file", "review_file_hash_mismatch", "incomplete_page_review",
+                                     "invalid_page_review_payload", "document_status_unready", "document_filename_mismatch",
+                                     "chunk_location_mismatch", "unresolved_source_marker"))
+            ):
+                review_binding_errors.append(bind_err)
+        if review_binding_errors and len(review_binding_errors) == len(passage_by_id):
+            raise PracticeGenerationError(
+                "Đoạn nguồn chưa được kiểm duyệt đầy đủ hoặc không khớp phiên bản đã kiểm duyệt "
+                f"({review_binding_errors[0]}). Hãy kiểm tra lại phiên bản tài liệu."
+            )
+
+        historical_used_questions = self._collect_historical_used_questions(list(passage_by_id))
         bank_questions: list[dict[str, Any]] = []
         if should_use_bank:
             bank_questions = self._collect_verified_bank_questions(
@@ -2723,7 +3181,25 @@ class PracticeService:
                 model=model,
                 difficulty=difficulty,
                 enforce_difficulty=enforce_difficulty,
+                explicit_topic=explicit_topic,
+                context_passages=context_passages,
             )
+        if difficulty == "medium" and not weak_topics and (
+            not bank_questions or any(is_sample_mean_question(q) for q in bank_questions)
+        ):
+            mean_issue = diagnose_sample_mean_source_issue(
+                list(passage_by_id.values()),
+                topic=topic,
+                explicit_topic=explicit_topic,
+                context_passages=context_passages,
+                searcher=self.searcher,
+                document_lookup=self.document_lookup,
+            )
+            if mean_issue:
+                raise PracticeGenerationError(
+                    "Đoạn nguồn về trung bình mẫu không đủ điều kiện kiểm định "
+                    f"({mean_issue}: nguồn mâu thuẫn, giả định/bác bỏ hoặc chưa kiểm duyệt)."
+                )
         questions = list(bank_questions)
         bank_reused_count = len(questions)
         had_candidates = bool(bank_questions)
@@ -2980,6 +3456,16 @@ class PracticeService:
                         extra_gen_kwargs["exclude_quotes"] = set(all_excluded_quotes)
                     if (has_varkw or "topic" in gen_params) and topic:
                         extra_gen_kwargs["topic"] = topic
+                    if has_varkw or "explicit_topic" in gen_params:
+                        extra_gen_kwargs["explicit_topic"] = explicit_topic
+                    if has_varkw or "context_passages" in gen_params:
+                        extra_gen_kwargs["context_passages"] = context_passages
+                    if has_varkw or "exclude_answers" in gen_params:
+                        extra_gen_kwargs["exclude_answers"] = {
+                            ans_txt for (_cid, ans_txt) in seen_answers if ans_txt
+                        }
+                    if has_varkw or "historical_exclude_questions" in gen_params:
+                        extra_gen_kwargs["historical_exclude_questions"] = historical_used_questions
                     if has_varkw or "used_chunk_ids" in gen_params:
                         extra_gen_kwargs["used_chunk_ids"] = used_cids
                     if (
@@ -3141,6 +3627,11 @@ class PracticeService:
                     for p in verify_params.values()
                 ):
                     extra_verify_kwargs["reject_reasons_out"] = attempt_reject_reasons
+                if "context_passages" in verify_params or any(
+                    p.kind == _inspect_verify.Parameter.VAR_KEYWORD
+                    for p in verify_params.values()
+                ):
+                    extra_verify_kwargs["context_passages"] = context_passages
                 verified = self._verify_questions(
                     candidates, passage_by_id, model,
                     difficulty=difficulty if enforce_difficulty else None,
@@ -3282,6 +3773,7 @@ class PracticeService:
                 "enforce_difficulty": bool(enforce_difficulty),
                 "chunk_hashes": cited_chunk_hashes,
                 "reused_count": bank_reused_count,
+                **({"explicit_topic": explicit_topic} if isinstance(explicit_topic, str) and explicit_topic.strip() else {}),
             },
         }
         # Persist session to SQLite BEFORE adding to in-memory cache or returning success
@@ -3349,10 +3841,36 @@ class PracticeService:
             res["cached_from_bank"] = bank_reused_count
         return res
 
+    def _selected_passages_with_context(
+        self,
+        doc_id: int,
+        page_num: int,
+        source_chunk_id: Optional[int],
+        *,
+        topic: Optional[str] = None,
+    ) -> tuple[list[dict], list[dict]]:
+        explicit_topic = topic.strip() if isinstance(topic, str) and topic.strip() else None
+        if source_chunk_id is None and explicit_topic is None:
+            selected = self._selected_passages(doc_id, page_num, None)
+            return selected, selected
+        sp_fn = getattr(self.searcher, "source_page_chunks", None)
+        all_page = sp_fn(doc_id, page_num, limit=1000) if callable(sp_fn) else []
+        if source_chunk_id is not None:
+            selected = [item for item in all_page if int(item.get("chunk_id", -1)) == source_chunk_id][:1]
+            return selected, all_page
+        if len(all_page) > 6:
+            from app.mean_practice import prioritize_page_passages_for_topic
+            selected = prioritize_page_passages_for_topic(all_page, explicit_topic, limit=6)
+            return selected, (all_page if len(all_page) > len(selected) else selected)
+        return all_page, all_page
+
     def generate(self, doc_id: int, page_num: int, count: int = 3,
                  model: Optional[str] = None,
                  source_chunk_id: Optional[int] = None,
-                 reuse_verified_bank: Optional[bool] = None) -> dict[str, Any]:
+                 reuse_verified_bank: Optional[bool] = None,
+                 topic: Optional[str] = None,
+                 difficulty: Optional[str] = None,
+                 enforce_difficulty: Optional[bool] = None) -> dict[str, Any]:
         inspect_fn = getattr(self.document_lookup, "inspect_document_status", None)
         if callable(inspect_fn):
             info = inspect_fn(doc_id=doc_id)
@@ -3366,13 +3884,17 @@ class PracticeService:
             if not document:
                 raise PracticeGenerationError("Không tìm thấy tài liệu đã chọn.")
 
-        passages = self._selected_passages(doc_id, page_num, source_chunk_id)
+        passages, page_context_passages = self._selected_passages_with_context(
+            doc_id, page_num, source_chunk_id, topic=topic
+        )
         if not passages:
             raise PracticeGenerationError("Trang đã chọn chưa có đoạn văn bản để tạo câu hỏi.")
 
         attach_quality = getattr(self.searcher, "_attach_page_quality_metadata", None)
         if callable(attach_quality):
             attach_quality(passages)
+            if page_context_passages is not passages:
+                attach_quality(page_context_passages)
         has_visual_warning = any(
             (p.get("page_quality") or {}).get("needs_review")
             and "unrepresented_formula_or_diagram_suspected"
@@ -3391,15 +3913,34 @@ class PracticeService:
             )
 
         doc_title = str(document.get("clean_title") or document.get("filename") or "")
+        explicit_topic = topic.strip() if isinstance(topic, str) and topic.strip() else None
+        display_topic = explicit_topic or doc_title
         from app.model_resolver import is_mlx_model
         target_model = model or DEFAULT_CHAT_MODEL
+        resolved_difficulty = difficulty or "medium"
+        resolved_enforce = bool(enforce_difficulty) if enforce_difficulty is not None else (difficulty is not None)
+
+        import inspect as _inspect_gen
+        gen_params = _inspect_gen.signature(self.generate_from_passages).parameters
+        has_varkw = any(param.kind == _inspect_gen.Parameter.VAR_KEYWORD for param in gen_params.values())
+        optional_gen_kwargs: dict[str, Any] = {}
+        if has_varkw or "difficulty" in gen_params:
+            optional_gen_kwargs["difficulty"] = resolved_difficulty
+        if (has_varkw or "enforce_difficulty" in gen_params) and resolved_enforce:
+            optional_gen_kwargs["enforce_difficulty"] = True
+        if (has_varkw or "explicit_topic" in gen_params) and explicit_topic is not None:
+            optional_gen_kwargs["explicit_topic"] = explicit_topic
+        if (has_varkw or "context_passages" in gen_params) and page_context_passages is not passages:
+            optional_gen_kwargs["context_passages"] = page_context_passages
+
         return self.generate_from_passages(
             passages,
             count=count,
             model=model,
             allow_retry=is_mlx_model(target_model),
-            topic=doc_title,
+            topic=display_topic,
             reuse_verified_bank=reuse_verified_bank,
+            **optional_gen_kwargs,
         )
 
     def _expire_sessions(self) -> None:
