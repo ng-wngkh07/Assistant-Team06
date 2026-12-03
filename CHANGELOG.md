@@ -5,6 +5,7 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 ## Unreleased
 
 ### Added
+- Document Q&A calculates sample means when the selected source provides a verified definition and cites the passage used for the calculation.
 - Document Q&A can calculate taxi witness probabilities using the cited Bayesian rule, explicit priors and per-color witness accuracy. Ambiguous testimony prompts a clarification.
 - Selected-page practice supports sets of one to five questions. Medium sample-mean exercises verify the arithmetic, answer choices and cited passage before presenting a question.
 - Source-bound two-step `hard`-difficulty proposal generator `source_hard_multistep_proposals` (`app/worked_practice.py`) wired into MLX `PracticeService._generate_text` (`app/practice.py`) with cross-chunk diversity, untrusted-instruction rejection, `<= 420`-char verbatim evidence binding, and preserved fail-closed independent `difficulty="hard"` review verification.

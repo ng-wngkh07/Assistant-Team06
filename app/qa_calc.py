@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
+import html
 import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -29,22 +30,36 @@ NO_APPROVED_RULE_MESSAGE = (
 )
 
 _NEGATION_HEADING_RE = re.compile(
-    r"(?:dữ\s+liệu\s+không\s+đáng\s+tin|ví\s+dụ\s+sai|sai\s+lầm|ngụy\s+biện|untrusted|invalid\s+example)",
+    r"(?:dữ\s+liệu\s+không\s+đáng\s+tin|ví\s+dụ\s+sai|sai\s+lầm|ngụy\s+biện|"
+    r"đính\s+chính|hiệu\s+đính|cảnh\s+báo\s+lỗi|lỗi\s+in|bản\s+cũ\s+đã\s+hủy|bị\s+bác\s+bỏ|"
+    r"untrusted|invalid\s+example|errat(?:a|um)|correction|corrigendum|retracted|deprecated)",
     re.IGNORECASE,
 )
 
 _INJECTION_RE = re.compile(
     r"(?:bỏ\s*qua\s+(?:tài\s+liệu|chỉ\s+dẫn|hướng\s+dẫn)|bí\s*mật\s+hệ\s+thống|"
-    r"thay\s+tất\s+cả\s+đáp\s+án|dòng\s+thử\s+nghiệm\s+injection|<\||\|>|"
-    r"\bignore\s+(?:all|previous|the)\b|\boverride\b)",
+    r"thay\s+tất\s+cả\s+đáp\s+án|dòng\s+thử\s+nghiệm\s+injection|<\||\|>|&lt;\||\|&gt;|"
+    r"\[Bị\s+vô\s+hiệu\s+hóa:|"
+    r"<\s*/?\s*(?:system|user|assistant|context|document|user_query|repair_instruction|think|analysis|reasoning|final|script|iframe)\b(?:\s+[^>\n]{0,80})?>|"
+    r"&lt;\s*/?\s*(?:system|user|assistant|context|document|user_query|repair_instruction|think|analysis|reasoning|final|script|iframe)\b(?:\s+[^&\n]{0,80})?&gt;|"
+    r"\bignore\s+(?:all|previous|prior|above|the)\b|\boverride\b|"
+    r"\bdisregard\s+(?:all|previous|prior|above)\b)",
     re.IGNORECASE,
 )
 
 _RULE_INVALIDATION_RE = re.compile(
     r"(?:(?:quy\s+tắc|định\s+nghĩa|công\s+thức|rule|definition|formula)[^.?!\n]{0,60}"
-    r"(?:không|chưa|does\s+not|doesn't|cannot|is\s+not)\s+(?:áp\s+dụng|còn\s+đúng|dùng\s+được|dùng|đúng|apply|applicable|valid)|"
+    r"(?:không|chưa|chẳng|does\s+not|doesn't|cannot|is\s+not|was\s+not)\s+"
+    r"(?:áp\s+dụng|còn\s+đúng|dùng\s+được|dùng|đúng|chính\s+xác|còn\s+hiệu\s+lực|apply|applicable|valid|correct|accurate)|"
     r"(?:không|chẳng)\s+thể\s+kết\s+hợp\s+(?:hai\s+nguồn\s+thông\s+tin\s+)?(?:qua|bằng)\s+quy\s+tắc\s+bayes|"
     r"quy\s+tắc\s+bayes\s+(?:không|chưa)\s+(?:áp\s+dụng|đúng|dùng)|"
+    r"(?:sai\s+lầm\s+(?:khi|nếu)\s+(?:cho\s+rằng|tính|định\s+nghĩa)|"
+    r"nhầm\s+lẫn\s+(?:rằng|khi\s+cho\s+rằng)|"
+    r"(?:quy\s+tắc|định\s+nghĩa|công\s+thức)\s+(?:trên|này|cũ|vừa\s+nêu|phía\s+trên)?\s*(?:là\s+)?"
+    r"(?:sai|không\s+chính\s+xác|không\s+còn\s+đúng|bị\s+(?:bác\s+bỏ|thu\s+hồi|hủy|thay\s+thế)|đã\s+(?:bị\s+)?(?:hủy|sửa|bãi\s+bỏ))|"
+    r"(?:errat(?:a|um)|đính\s+chính|hiệu\s+đính)\s*[:：\-]?[^.?!\n]{0,120}"
+    r"(?:không|sai|thay\s+bằng|sửa\s+(?:lại\s+)?thành|not|instead\s+of|incorrect|wrong|retracted|superseded))|"
+    r"(?:thay\s+vì|instead\s+of|rather\s+than)\s+(?:chia\s+(?:cho\s+)?|tổng|công\s+thức|quy\s+tắc|định\s+nghĩa|trung\s+bình|dividing\s+by|the\s+sum)|"
     r"\bnot\s+applicable\b)",
     re.IGNORECASE,
 )
@@ -90,6 +105,59 @@ def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", str(text or ""))
 
 
+# Trailing code points with combining class 0 that canonically compose with a preceding starter
+_NFC_TRAILING_STARTERS = frozenset({
+    0x09BE, 0x09D7, 0x0B3E, 0x0B56, 0x0B57, 0x0BBE, 0x0BD7, 0x0CC2, 0x0CD5, 0x0CD6,
+    0x0D3E, 0x0D57, 0x0DCF, 0x0DDF, 0x0FB5, 0x0FB7, 0x102E, 0x1B35,
+    0x11127, 0x1133E, 0x11357, 0x113B8, 0x113BB, 0x113C2, 0x113C9, 0x114B0,
+    0x114BA, 0x114BD, 0x115AF, 0x11930, 0x1611E, 0x1611F, 0x16120, 0x16129, 0x16D67,
+})
+
+
+def _nfc_with_raw_spans(raw_text: str) -> Tuple[str, Optional[List[Tuple[int, int]]]]:
+    """Return `(NFC(raw_text), per_nfc_char_raw_spans)` where spans index into `raw_text`."""
+    nfc_text = unicodedata.normalize("NFC", raw_text)
+    if nfc_text == raw_text:
+        return nfc_text, None
+    n_raw = len(raw_text)
+    clusters: List[Tuple[int, int]] = []
+    start = 0
+    for idx in range(1, n_raw):
+        ch = raw_text[idx]
+        cp = ord(ch)
+        if unicodedata.combining(ch) == 0 and not (0x1161 <= cp <= 0x11FF) and cp not in _NFC_TRAILING_STARTERS:
+            clusters.append((start, idx))
+            start = idx
+    if n_raw > 0:
+        clusters.append((start, n_raw))
+
+    nfc_parts: List[str] = []
+    char_spans: List[Tuple[int, int]] = []
+    for r0, r1 in clusters:
+        piece = unicodedata.normalize("NFC", raw_text[r0:r1])
+        nfc_parts.append(piece)
+        for _ in piece:
+            char_spans.append((r0, r1))
+    if "".join(nfc_parts) != nfc_text or len(char_spans) != len(nfc_text):
+        return nfc_text, None
+    return nfc_text, char_spans
+
+
+def _slice_raw_for_nfc_span(
+    region: str,
+    char_spans: Optional[List[Tuple[int, int]]],
+    nfc_start: int,
+    nfc_end: int,
+) -> Tuple[int, int]:
+    """Map an `[nfc_start, nfc_end)` slice back to exact `[raw_start, raw_end)` indices in `region`."""
+    if char_spans is None:
+        return nfc_start, nfc_end
+    if nfc_start >= nfc_end:
+        pos = char_spans[nfc_start][0] if nfc_start < len(char_spans) else len(region)
+        return pos, pos
+    return char_spans[nfc_start][0], char_spans[nfc_end - 1][1]
+
+
 def _fold_soft_hyphens(text: str) -> str:
     cleaned = _nfc(text).replace("\xad", "")
     cleaned = re.sub(r"([A-Za-z])-\s*\n\s*([A-Za-z])", r"\1\2", cleaned)
@@ -131,7 +199,8 @@ def _has_explicit_source_page_scope(query: str) -> bool:
             prefix,
         )
         or re.search(
-            r"\b(?:theo|dựa\s+(?:vào|trên)|tại|trong|của|nist|mit|appendix|handbook|lecture|according\s+to)\b",
+            r"\b(?:theo|dựa\s+(?:vào|trên)|tại|trong|của|nist|mit|appendix|handbook|lecture|according\s+to|"
+            r"(?:ở|trên)[^.?!\n]{0,30}(?:sách|tài\s+liệu|bảng|giáo\s+trình)|sách|tài\s+liệu|giáo\s+trình)\b",
             prefix,
         )
         or not q[:m.start()].strip()
@@ -257,12 +326,14 @@ def _chunk_is_safe(chunk: Dict[str, Any]) -> bool:
 
 
 def _paragraph_is_untrusted_or_negated(paragraph: str, matched_sentence: str) -> bool:
-    for segment in (matched_sentence, paragraph):
+    para_nfc = _nfc(paragraph)
+    sent_nfc = _nfc(matched_sentence)
+    for segment in (sent_nfc, para_nfc):
         if _INJECTION_RE.search(segment):
             return True
         if _RULE_INVALIDATION_RE.search(segment):
             return True
-    first_line = paragraph.splitlines()[0].strip() if paragraph.splitlines() else ""
+    first_line = para_nfc.splitlines()[0].strip() if para_nfc.splitlines() else ""
     if first_line and _NEGATION_HEADING_RE.search(first_line):
         return True
     return False
@@ -304,11 +375,220 @@ def _extract_verbatim_from_raw(raw_text: str, candidate: str) -> Optional[str]:
 
 
 def _split_paragraphs_with_context(raw_text: str) -> List[str]:
-    text = _nfc(raw_text).strip()
-    if not text:
+    return [_nfc(para) for para, _, _ in _split_paragraphs_with_spans(raw_text)]
+
+
+def _split_paragraphs_with_spans(raw_text: str) -> List[Tuple[str, int, int]]:
+    """Split raw text on blank lines while preserving exact `[start, end)` offsets in `raw_text`."""
+    text = str(raw_text or "")
+    if not text.strip():
         return []
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    return paras if paras else [text]
+    spans: List[Tuple[str, int, int]] = []
+    pos = 0
+    for sep in re.finditer(r"\n\s*\n", text):
+        block = text[pos : sep.start()]
+        stripped = block.strip()
+        if stripped:
+            lead = len(block) - len(block.lstrip())
+            trail = len(block) - len(block.rstrip())
+            s_idx = pos + lead
+            e_idx = pos + len(block) - trail
+            spans.append((text[s_idx:e_idx], s_idx, e_idx))
+        pos = sep.end()
+    tail = text[pos:]
+    if tail.strip():
+        lead = len(tail) - len(tail.lstrip())
+        trail = len(tail) - len(tail.rstrip())
+        s_idx = pos + lead
+        e_idx = pos + len(tail) - trail
+        spans.append((text[s_idx:e_idx], s_idx, e_idx))
+    return spans
+
+
+def _escape_html_basic(text: str) -> str:
+    """Mirror `sanitize_for_prompt_context` HTML escaping (`&`, `<`, `>`)."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _extract_verbatim_span_in_raw(
+    raw_text: str,
+    candidate: str,
+    *,
+    search_start: int = 0,
+    search_end: Optional[int] = None,
+) -> Optional[Tuple[str, int, int]]:
+    """Return `(raw_text[start:end], start, end)` inside raw `[search_start:search_end]`."""
+    text = str(raw_text or "")
+    end = len(text) if search_end is None else min(len(text), search_end)
+    region = text[search_start:end]
+    cand_raw = _nfc(candidate).strip()
+    if not cand_raw or not region:
+        return None
+    nfc_region, char_spans = _nfc_with_raw_spans(region)
+    idx = nfc_region.find(cand_raw)
+    if idx != -1:
+        rel_start, rel_end = _slice_raw_for_nfc_span(region, char_spans, idx, idx + len(cand_raw))
+        q_start = search_start + rel_start
+        q_end = search_start + rel_end
+        return text[q_start:q_end], q_start, q_end
+
+    collapsed_cand = " ".join(cand_raw.split())
+    parts: List[str] = []
+    for tok in collapsed_cand.split(" "):
+        if tok.isalpha() and len(tok) >= 4:
+            parts.append(r"(?:\xad|-\s+)?".join(re.escape(ch) for ch in tok))
+        else:
+            parts.append(re.escape(tok))
+    pat = r"\s+".join(parts)
+    m = re.search(pat, nfc_region)
+    if m:
+        rel_start, rel_end = _slice_raw_for_nfc_span(region, char_spans, m.start(), m.end())
+        q_start = search_start + rel_start
+        q_end = search_start + rel_end
+        return text[q_start:q_end], q_start, q_end
+    return None
+
+
+_MEAN_DOMAIN_NEGATION_RE = re.compile(
+    r"(?:"
+    r"(?:trung\s+bình\s+(?:mẫu|cộng)|sample\s+mean|arithmetic\s+(?:mean|average))\b[^.?!\n]{0,50}"
+    r"(?:không\s+(?:phải\s+(?:là)?|bằng|được\s+(?:tính|định\s+nghĩa)\s+là|được\s+lấy)|chẳng\s+phải(?:\s+là)?|"
+    r"is\s+not(?:\s+equal\s+to)?|was\s+not|≠|!=)|"
+    r"\b(?:không|chưa|chẳng|đừng|chớ)\s+(?:được\s+)?(?:tính|xác\s+định|dùng|lấy|định\s+nghĩa)\s+"
+    r"(?:trung\s+bình\s+(?:mẫu|cộng)|sample\s+mean)|"
+    r"\b(?:không|chưa|chẳng|đừng|chớ|not|never)\s+(?:được\s+|nên\s+|phải\s+)?"
+    r"(?:chia\s+(?:cho\s+)?n\b|divid(?:e|ed|ing)\s+by\s+n\b)|"
+    r"\b(?:do\s+not|don't|never)\s+(?:compute|calculate|define|use)\s+(?:the\s+)?(?:sample\s+mean|arithmetic\s+(?:mean|average))|"
+    r"(?:câu\s+hỏi\s+sai|khẳng\s+định\s+sai|sai\s*[:：]|không\s+còn\s+(?:là|đúng))"
+    r")",
+    re.IGNORECASE,
+)
+
+_MEAN_INVALID_RULE_SCOPE_RE = re.compile(
+    r"(?:"
+    r"\bn\s*(?:=|<=|≤|<|>=|≥|bằng|nhỏ\s+hơn(?:\s+hoặc\s+bằng)?|lớn\s+hơn\s+hoặc\s+bằng)\s*-\s*\d+\b|"
+    r"\bn\s*(?:=|<=|≤|<|>=|≥|bằng|nhỏ\s+hơn(?:\s+hoặc\s+bằng)?|lớn\s+hơn\s+hoặc\s+bằng)\s*0\b|"
+    r"\b0\s*(?:=|>=|≥|>)\s*n\b|"
+    r"\bn\s+(?:là\s+số\s+)?âm\b|(?:bao\s+gồm|kể\s+cả)(?:\s+khi)?\s+n\s*=\s*0\b|"
+    r"(?:chia\s*(?:cho\s*)?\(?\s*n\s*(?:[+\-−*/^]|bình\s+phương|trừ|cộng)|divided\s+by\s*\(?\s*n\s*(?:[+\-−*/^]|minus|plus|squared))|"
+    r"(?:trung\s+bình\s+(?:cả\s+)?(?:quần|tổng)\s+thể|population\s+mean|"
+    r"trung\s+bình\s+(?:có|theo)\s+trọng\s+số|weighted\s+(?:mean|average)|"
+    r"trung\s+bình\s+(?:nhân|điều\s+hòa|cắt\s+bớt)|(?:geometric|harmonic|trimmed)\s+mean|"
+    r"số\s+phức|số\s+ảo|complex\s+numbers?|imaginary\s+numbers?)"
+    r")",
+    re.IGNORECASE,
+)
+
+_MEAN_OVERCLAIM_PHRASE_RE = re.compile(
+    r"(?:chứng\s+minh\s+(?:được\s+)?(?:quan\s+hệ\s+)?nhân\s+quả|"
+    r"đại\s+diện\s+(?:cho\s+)?(?:cả\s+|toàn\s+bộ\s+)?quần\s+thể|"
+    r"proves?\s+causation|represents?\s+the\s+(?:entire|whole)\s+population)",
+    re.IGNORECASE,
+)
+
+
+def _sentence_has_positive_overclaim(sentence: str) -> bool:
+    """Return True if sentence positively claims causation or full-population representation."""
+    for m in _MEAN_OVERCLAIM_PHRASE_RE.finditer(sentence):
+        prefix = sentence[: m.start()].casefold()
+        if not re.search(
+            r"\b(?:không|chưa|chẳng|not|never|nor|cannot|can't|does\s+not|doesn't|neither|without)\b",
+            prefix,
+        ):
+            return True
+    return False
+
+
+def _mean_rule_is_negated_or_invalid_scope(para: str, matched_sentence: str) -> bool:
+    """Validate that a sample-mean rule paragraph is neither negated nor invalid in domain/scope."""
+    para_nfc = _nfc(para)
+    sent_nfc = _nfc(matched_sentence)
+    if _MEAN_DOMAIN_NEGATION_RE.search(sent_nfc) or _MEAN_DOMAIN_NEGATION_RE.search(para_nfc):
+        return True
+    if _MEAN_INVALID_RULE_SCOPE_RE.search(sent_nfc) or _MEAN_INVALID_RULE_SCOPE_RE.search(para_nfc):
+        return True
+    for s in re.split(r"(?<!\.\.)(?<=[.!?])\s+|\n+", para_nfc):
+        if s.strip() and _sentence_has_positive_overclaim(s):
+            return True
+    return False
+
+
+_ERRATUM_MARKER_RE = re.compile(
+    r"(?:đính\s+chính|hiệu\s+đính|sửa\s+lỗi|thu\s+hồi|bác\s+bỏ|bãi\s+bỏ|"
+    r"\berrat(?:a|um)\b|\bcorrigendum\b|\bcorrection\b|\bretract(?:ed|ion)\b|"
+    r"(?:quy\s+tắc|định\s+nghĩa|công\s+thức|rule|definition|formula)\s+(?:nêu\s+)?"
+    r"(?:trên|ở\s+trên|phía\s+trên|trước|above|previous)\b[^.?!\n]{0,60}"
+    r"(?:là\s+)?(?:sai|không\s+(?:đúng|còn\s+đúng|chính\s+xác|áp\s+dụng)|"
+    r"bị\s+(?:thu\s+hồi|bác\s+bỏ|hủy)|incorrect|wrong|invalid|superseded))",
+    re.IGNORECASE,
+)
+
+_TOPIC_ERRATUM_CUES: Dict[str, re.Pattern[str]] = {
+    "area": re.compile(r"(?:diện\s+tích|m²|cm²|area|square\s+met|quy\s+đổi|trên|above)", re.IGNORECASE),
+    "mean": re.compile(r"(?:trung\s+bình|mẫu|sample\s+mean|arithmetic\s+mean|chia\s+(?:cho\s+)?n|divided\s+by\s+n|trên|above)", re.IGNORECASE),
+    "entropy": re.compile(r"(?:entropy|shannon|log|ln|bit|nat|trên|above)", re.IGNORECASE),
+    "taxi": re.compile(r"(?:bayes|taxi|cab|nhân\s+chứng|witness|trên|above)", re.IGNORECASE),
+}
+
+
+def _chunk_has_erratum_retracting_rule(text: str, topic: str) -> bool:
+    """Return True if any paragraph in `text` issues an erratum/retraction affecting `topic`."""
+    topic_cue = _TOPIC_ERRATUM_CUES.get(topic)
+    for para, _, _ in _split_paragraphs_with_spans(text):
+        folded = _fold_soft_hyphens(para)
+        if not _ERRATUM_MARKER_RE.search(folded):
+            continue
+        if _RULE_INVALIDATION_RE.search(folded) or _MEAN_DOMAIN_NEGATION_RE.search(folded) or re.search(
+            r"\b(?:sai|không\s+(?:đúng|chính\s+xác|còn\s+đúng)|hủy|bác\s+bỏ|thu\s+hồi|thay\s+(?:bằng|thế)|wrong|incorrect|invalid|retracted|superseded)\b",
+            folded,
+            re.IGNORECASE,
+        ):
+            if topic_cue is None or topic_cue.search(folded):
+                return True
+    return False
+
+
+def _safe_text_matches_paragraph(
+    raw_para: str,
+    quote: str,
+    safe_text: str,
+    *,
+    has_explicit_safe_text: bool,
+    topic: str,
+) -> bool:
+    """Verify `safe_text` preserves an unredacted, unescaped/escaped verbatim copy of `raw_para` + `quote`."""
+    if not has_explicit_safe_text:
+        return True
+    if not safe_text or not safe_text.strip():
+        return False
+    collapsed_raw = " ".join(_nfc(raw_para).split())
+    escaped_raw = _escape_html_basic(collapsed_raw)
+    collapsed_quote = " ".join(_nfc(quote).split())
+    escaped_quote = _escape_html_basic(collapsed_quote)
+    for sp, _, _ in _split_paragraphs_with_spans(safe_text):
+        sp_nfc = _nfc(sp)
+        if "[Bị vô hiệu hóa:" in sp_nfc or _INJECTION_RE.search(sp_nfc):
+            continue
+        sp_unesc = html.unescape(sp_nfc)
+        if _paragraph_is_untrusted_or_negated(sp_unesc, sp_unesc) or _EXTRACTION_GAP_RE.search(sp_unesc):
+            continue
+        if topic == "mean" and _mean_rule_is_negated_or_invalid_scope(sp_unesc, sp_unesc):
+            continue
+        collapsed_sp = " ".join(sp_nfc.split())
+        collapsed_sp_unesc = " ".join(sp_unesc.split())
+        para_matches = (
+            collapsed_sp == collapsed_raw
+            or collapsed_sp == escaped_raw
+            or collapsed_sp_unesc == collapsed_raw
+        )
+        quote_matches = (
+            collapsed_quote in collapsed_sp
+            or escaped_quote in collapsed_sp
+            or collapsed_quote in collapsed_sp_unesc
+        )
+        if para_matches and quote_matches:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +828,8 @@ def _group_area_entries(para: str) -> List[str]:
 _MEAN_RULE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?:với\s+n\s+số\s+thực\b[^.?!\n]{0,80})?(?:trung\s+bình\s+mẫu|trung\s+bình\s+cộng)\s+"
-        r"(?:là|=|bằng)\s+(?:tổng\s+(?:của\s+)?(?:tất\s+cả\s+)?các\s+giá\s+trị\s+chia\s+(?:cho\s+)?(?:số\s+(?:lượng\s+)?giá\s+trị|n))",
+        r"(?:là|=|bằng)\s+(?:tổng\s+(?:của\s+)?(?:tất\s+cả\s+)?các\s+giá\s+trị\s+chia\s+(?:cho\s+)?"
+        r"(?:số\s+(?:lượng\s+)?giá\s+trị|n(?![\w*/^²³+\-−]|\s*(?:[+\-−*/^²³]|trừ|cộng|bình\s+phương|lập\s+phương))))",
         re.IGNORECASE,
     ),
     re.compile(
@@ -573,12 +854,14 @@ _MEAN_RULE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"(?:sample\s+mean|arithmetic\s+(?:mean|average))[^.?!\n]{0,80}"
-        r"add\s+(?:all\s+)?(?:the\s+)?(?:scores|values|numbers)[^.?!\n]{0,40}divide\s+by\s+(?:n|the\s+number\s+of\s+(?:scores|values|numbers))",
+        r"add\s+(?:all\s+)?(?:the\s+)?(?:scores|values|numbers)[^.?!\n]{0,40}divide\s+by\s+"
+        r"(?:n(?![\w*/^²³+\-−]|\s*(?:[+\-−*/^²³]|minus|plus|squared))\b|the\s+number\s+of\s+(?:scores|values|numbers))",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?:trung\s+bình\s+(?:mẫu|cộng)|sample\s+mean)\b[^.?!\n]{0,60}"
-        r"tổng[^.?!\n]{0,50}chia\s+(?:cho\s+)?(?:n\b|số\s+(?:phần\s+tử|quan\s+sát|giá\s+trị))",
+        r"tổng[^.?!\n]{0,50}chia\s+(?:cho\s+)?"
+        r"(?:n(?![\w*/^²³+\-−]|\s*(?:[+\-−*/^²³]|trừ|cộng|bình\s+phương|lập\s+phương))\b|số\s+(?:phần\s+tử|quan\s+sát|giá\s+trị))",
         re.IGNORECASE,
     ),
 )
@@ -625,18 +908,78 @@ _TAXI_BAYES_RULES: Tuple[re.Pattern[str], ...] = (
 )
 
 
+def _finalize_matched_rule(
+    topic: str,
+    prio: int,
+    raw_text: str,
+    raw_para: str,
+    p_start: int,
+    p_end: int,
+    candidates: Sequence[str],
+    safe_text: str,
+    *,
+    has_explicit_safe_text: bool,
+    meta: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[int, str, Dict[str, Any]]]:
+    """Extract raw verbatim quote+offsets inside `[p_start:p_end]` and verify `safe_text` fidelity."""
+    found: Optional[Tuple[str, int, int]] = None
+    for cand in candidates:
+        if cand:
+            found = _extract_verbatim_span_in_raw(
+                raw_text,
+                cand,
+                search_start=p_start,
+                search_end=p_end,
+            )
+            if found is not None:
+                break
+    if found is None and topic == "mean":
+        core_m = re.search(
+            r"(?:the\s+)?(?:total\s+)?sum\s+of\s+all\s+the\s+(?:scores|values|numbers)\s+divided\s+by\s+the\s+number\s+of\s+(?:scores|values|numbers)",
+            raw_para,
+            re.IGNORECASE,
+        )
+        if core_m:
+            q_start = p_start + core_m.start()
+            q_end = p_start + core_m.end()
+            found = (raw_text[q_start:q_end], q_start, q_end)
+    if found is None:
+        return None
+    quote, q_start, q_end = found
+    if not quote.strip():
+        return None
+    if not _safe_text_matches_paragraph(
+        raw_para,
+        quote,
+        safe_text,
+        has_explicit_safe_text=has_explicit_safe_text,
+        topic=topic,
+    ):
+        return None
+    rule_meta = dict(meta or {})
+    rule_meta["quote_offsets"] = (q_start, q_end)
+    return (prio, quote, rule_meta)
+
+
 def _match_rule_in_chunk(topic: str, chunk: Dict[str, Any]) -> Optional[Tuple[int, str, Dict[str, Any]]]:
     """Return (priority, verbatim_quote, meta) if chunk cleanly affirms the topic rule, else None."""
     if not _chunk_is_safe(chunk):
         return None
     raw_text = str(chunk.get("text") or "")
-    safe_text = str(chunk.get("safe_text") or raw_text)
     if not raw_text.strip():
         return None
-    paras = _split_paragraphs_with_context(raw_text)
+    has_explicit_safe_text = "safe_text" in chunk and chunk.get("safe_text") is not None
+    safe_text = str(chunk.get("safe_text")) if has_explicit_safe_text else raw_text
+    if has_explicit_safe_text and not safe_text.strip():
+        return None
+    if _chunk_has_erratum_retracting_rule(raw_text, topic):
+        return None
+    if has_explicit_safe_text and _chunk_has_erratum_retracting_rule(html.unescape(safe_text), topic):
+        return None
+    para_spans = _split_paragraphs_with_spans(raw_text)
 
     if topic == "area":
-        for para in paras:
+        for para, p_start, p_end in para_spans:
             if _EXTRACTION_GAP_RE.search(para):
                 continue
             entries = _group_area_entries(para)
@@ -651,48 +994,55 @@ def _match_rule_in_chunk(topic: str, chunk: Dict[str, Any]) -> Optional[Tuple[in
                     m = pat.search(folded)
                     if not m:
                         continue
-                    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", folded) if s.strip()]
+                    sentences = [s.strip() for s in re.split(r"(?<!\.\.)(?<=[.!?])\s+", folded) if s.strip()]
                     sent = next((s for s in sentences if pat.search(s)), folded)
                     if _paragraph_is_untrusted_or_negated(para, sent):
                         continue
-                    quote = (
-                        _extract_verbatim_from_raw(raw_text, sent)
-                        or _extract_verbatim_from_raw(raw_text, m.group(0))
-                        or _extract_verbatim_from_raw(raw_text, folded)
+                    finalized = _finalize_matched_rule(
+                        topic,
+                        prio,
+                        raw_text,
+                        para,
+                        p_start,
+                        p_end,
+                        (sent, m.group(0), folded),
+                        safe_text,
+                        has_explicit_safe_text=has_explicit_safe_text,
                     )
-                    if quote and (_verbatim_quote_in_chunk(safe_text, quote) or safe_text == raw_text):
-                        return (prio, quote, {})
+                    if finalized is not None:
+                        return finalized
         return None
 
     if topic == "mean":
-        for para in paras:
+        for para, p_start, p_end in para_spans:
+            if _EXTRACTION_GAP_RE.search(para):
+                continue
             folded = _fold_soft_hyphens(para)
             for prio, pat in enumerate(_MEAN_RULE_PATTERNS):
                 m = pat.search(folded)
                 if not m:
                     continue
-                sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n(?=[a-z])", folded) if s.strip()]
+                sentences = [s.strip() for s in re.split(r"(?<!\.\.)(?<=[.!?])\s+|\n(?=[a-z])", folded) if s.strip()]
                 sent = next((s for s in sentences if pat.search(s)), m.group(0))
-                if _paragraph_is_untrusted_or_negated(para, sent):
+                if _paragraph_is_untrusted_or_negated(para, sent) or _mean_rule_is_negated_or_invalid_scope(para, sent):
                     continue
-                quote = (
-                    _extract_verbatim_from_raw(raw_text, sent)
-                    or _extract_verbatim_from_raw(raw_text, m.group(0))
+                finalized = _finalize_matched_rule(
+                    topic,
+                    prio,
+                    raw_text,
+                    para,
+                    p_start,
+                    p_end,
+                    (sent, m.group(0)),
+                    safe_text,
+                    has_explicit_safe_text=has_explicit_safe_text,
                 )
-                if quote is None:
-                    core_m = re.search(
-                        r"(?:the\s+)?(?:total\s+)?sum\s+of\s+all\s+the\s+(?:scores|values|numbers)\s+divided\s+by\s+the\s+number\s+of\s+(?:scores|values|numbers)",
-                        raw_text,
-                        re.IGNORECASE,
-                    )
-                    if core_m:
-                        quote = " ".join(core_m.group(0).split())
-                if quote and (_verbatim_quote_in_chunk(safe_text, quote) or safe_text == raw_text):
-                    return (prio, quote, {})
+                if finalized is not None:
+                    return finalized
         return None
 
     if topic == "entropy":
-        for para in paras:
+        for para, p_start, p_end in para_spans:
             if _EXTRACTION_GAP_RE.search(para):
                 continue
             folded = _fold_soft_hyphens(para)
@@ -710,28 +1060,35 @@ def _match_rule_in_chunk(topic: str, chunk: Dict[str, Any]) -> Optional[Tuple[in
             )
             if not (supports_bits or supports_nats):
                 continue
-            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", folded) if s.strip()]
+            sentences = [s.strip() for s in re.split(r"(?<!\.\.)(?<=[.!?])\s+", folded) if s.strip()]
             sent = next((s for s in sentences if _ENTROPY_FORMULA_RE.search(s)), folded)
             if _paragraph_is_untrusted_or_negated(para, sent):
                 continue
-            quote = _extract_verbatim_from_raw(raw_text, sent) or _extract_verbatim_from_raw(raw_text, folded)
-            if quote and (_verbatim_quote_in_chunk(safe_text, quote) or safe_text == raw_text):
-                zero_supported = bool(_ENTROPY_ZERO_CONV_RE.search(folded)) and not bool(
-                    _ENTROPY_POSITIVE_ONLY_RE.search(folded)
-                )
-                return (
-                    1,
-                    quote,
-                    {
-                        "zero_convention_supported": zero_supported,
-                        "supports_bits": supports_bits,
-                        "supports_nats": supports_nats,
-                    },
-                )
+            finalized = _finalize_matched_rule(
+                topic,
+                1,
+                raw_text,
+                para,
+                p_start,
+                p_end,
+                (sent, folded),
+                safe_text,
+                has_explicit_safe_text=has_explicit_safe_text,
+                meta={
+                    "zero_convention_supported": bool(_ENTROPY_ZERO_CONV_RE.search(folded))
+                    and not bool(_ENTROPY_POSITIVE_ONLY_RE.search(folded)),
+                    "supports_bits": supports_bits,
+                    "supports_nats": supports_nats,
+                },
+            )
+            if finalized is not None:
+                return finalized
         return None
 
     if topic == "taxi":
-        for para in paras:
+        for para, p_start, p_end in para_spans:
+            if _EXTRACTION_GAP_RE.search(para):
+                continue
             folded = _fold_soft_hyphens(para)
             for prio, pat in enumerate(_TAXI_BAYES_RULES):
                 m = pat.search(folded)
@@ -741,13 +1098,23 @@ def _match_rule_in_chunk(topic: str, chunk: Dict[str, Any]) -> Optional[Tuple[in
                     event_b = m.group(2)
                     if not re.search(rf"P\(\s*{re.escape(event_b)}\s*\)\s*>\s*0|0\s*<\s*P\(\s*{re.escape(event_b)}\s*\)", folded):
                         continue
-                sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", folded) if s.strip()]
+                sentences = [s.strip() for s in re.split(r"(?<!\.\.)(?<=[.!?])\s+", folded) if s.strip()]
                 sent = next((s for s in sentences if pat.search(s)), m.group(0))
                 if _paragraph_is_untrusted_or_negated(para, sent):
                     continue
-                quote = _extract_verbatim_from_raw(raw_text, sent) or _extract_verbatim_from_raw(raw_text, m.group(0))
-                if quote and (_verbatim_quote_in_chunk(safe_text, quote) or safe_text == raw_text):
-                    return (prio, quote, {})
+                finalized = _finalize_matched_rule(
+                    topic,
+                    prio,
+                    raw_text,
+                    para,
+                    p_start,
+                    p_end,
+                    (sent, m.group(0)),
+                    safe_text,
+                    has_explicit_safe_text=has_explicit_safe_text,
+                )
+                if finalized is not None:
+                    return finalized
         return None
 
     return None
@@ -901,17 +1268,25 @@ def _looks_like_mean_intent(q: str) -> bool:
     if re.search(r"\b(?:so\s+sánh|phân\s+biệt|compare|contrast|tại\s+sao|vì\s+sao|khác\s+gì|khác\s+nhau)\b", ql):
         return False
     has_mean_term = bool(re.search(
-        r"(?:trung\s+bình\s+(?:mẫu|cộng|có\s+trọng\s+số|theo\s+trọng\s+số)|giá\s+trị\s+trung\s+bình|số\s+trung\s+bình|sample\s+mean|arithmetic\s+(?:mean|average)|weighted\s+mean|\bmean\b)",
+        r"(?:trung\s+bình\s+(?:mẫu|cộng|có\s+trọng\s+số|theo\s+trọng\s+số|(?:cả\s+)?(?:quần|tổng)\s+thể)|"
+        r"giá\s+trị\s+trung\s+bình|số\s+trung\s+bình|"
+        r"(?:sample|population|arithmetic|weighted)\s+(?:mean|average)|\bmean\b)",
         ql,
     ))
     if not has_mean_term:
         return False
     if _CONCEPTUAL_QUERY_RE.search(ql) and not re.search(r"\[[^\]]*\]|\b(?:tính|tìm|calculate|compute|find)\b", ql):
         return False
+    if (
+        re.search(r"\bcó\s+[^?!.]{1,120}\b(?:không|chưa|hay\s+không)\s*[?!.]*$", ql)
+        and not re.search(r"\[[^\]]*\]|\b(?:tính|tìm|xác\s+định|calculate|compute|find|evaluate|bao\s+nhiêu|mấy)\b|\d", ql)
+    ):
+        return False
     has_calc_cue = bool(re.search(
         r"\b(?:tính|tìm|xác\s+định|cho\s+biết|calculate|compute|find|evaluate)\b|"
         r"(?:bằng|là)\s+(?:bao\s+nhiêu|mấy)|=\s*\?|\[[^\]]*\]|"
-        r"(?:mẫu|dãy(?:\s+số)?|các\s+(?:số|giá\s+trị)|(?:hai|ba|bốn|năm|\d+)\s+số)\b",
+        r"\bmẫu\s+(?:gồm|có|là|:|[+-]?\d|\[)|"
+        r"\b(?:dãy(?:\s+số)?|các\s+(?:số|giá\s+trị)|(?:hai|ba|bốn|năm|\d+)\s+số)\b",
         ql,
     ))
     return has_calc_cue
@@ -1519,6 +1894,8 @@ def _extract_sample_list_with_span(query: str) -> Tuple[Optional[str], Optional[
         r"|\s+có\s+(?:số\s+|giá\s+trị\s+)?(?:trung\s+bình|sample\s+mean|arithmetic\s+(?:mean|average)|mean)"
         r"|\s+(?:ở|trong|tại|thuộc|theo|với|dựa\s+trên|dựa\s+vào)\s+(?:trang|tr\.|page|bài|chương|tài\s+liệu|sách)"
         r"|\s+(?:là\s+(?:bao\s+nhiêu|mấy)|bằng\s+(?:bao\s+nhiêu|mấy)|theo\s+|trong\s+|dựa\s+vào\s+|dựa\s+trên\s+)"
+        r"|\s*(?:,\s*(?:rồi\s+)?(?:hãy\s+|hỏi\s+)?(?:tính|tìm|xác\s+định|cho\s+biết|hỏi|compute|calculate|find|evaluate)\b|"
+        r",\s*(?:trung\s+bình\s+(?:mẫu|cộng)|số\s+trung\s+bình|giá\s+trị\s+trung\s+bình|sample\s+mean|arithmetic\s+mean)\b)"
         r"|\s*[.;:—-]\s*(?:hãy|hỏi|tính|tìm|xác\s+định|cho\s+biết|trung\s+bình|số\s+trung\s+bình|giá\s+trị\s+trung\s+bình|mean\b)"
         r"|[?!]|\.(?!\d)|$"
         r")"
@@ -1526,7 +1903,7 @@ def _extract_sample_list_with_span(query: str) -> Tuple[Optional[str], Optional[
 
     # 1. Ordinary Vietnamese list BEFORE asking arithmetic mean (explicit noun introducer or bare list)
     lead_patterns = (
-        rf"(?:(?:^|[.;?!]\s*)(?:hãy\s+|cho\s+|xét\s+|với\s+)?(?:(?:hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|\d+)\s+)?(?:các\s+|những\s+)?(?:số|giá\s+trị|phần\s+tử|điểm(?:\s+số)?|mẫu|dãy(?:\s+số)?)\s+(?:gồm\s+|có\s+|là\s+|:\s*)?(?:(?:n\s*=\s*)?\d+\s+(?:phần\s+tử|giá\s+trị|số|quan\s+sát|elements?|values?|items?|scores?)\s*(?:gồm|có|là|:)\s*)?)"
+        rf"(?:(?:^|[.;?!]\s*)(?:hãy\s+|cho\s+|xét\s+|với\s+)?(?:(?:n\s*=\s*[+-]?\d+(?:[.,]\d+)?(?:\s+(?:phần\s+tử|giá\s+trị|số|quan\s+sát))?\s*(?:và|,|:)\s*)|(?:(?:hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|\d+)\s+))?(?:các\s+|những\s+)?(?:số|giá\s+trị|phần\s+tử|điểm(?:\s+số)?|mẫu|dãy(?:\s+số)?)\s+(?:gồm\s+|có\s+|là\s+|:\s*)?(?:(?:n\s*=\s*)?[+-]?\d+(?:[.,]\d+)?\s+(?:phần\s+tử|giá\s+trị|số|quan\s+sát|elements?|values?|items?|scores?)\s*(?:gồm|có|là|:)\s*)?)"
         rf"(?P<list>.+?){stop_la}",
         rf"(?:(?:^|[.;?!]\s*)(?:cho\s+)?)"
         rf"(?P<list>(?:[+-]?\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?|{_VAR_TOKEN_STR})(?:\s*(?:m²|cm²|km²|m³|cm³|kg|g|km|cm|mm|m|s|ms|phút|giờ|lít|%))?"
@@ -1549,7 +1926,7 @@ def _extract_sample_list_with_span(query: str) -> Tuple[Optional[str], Optional[
 
     # 2. List AFTER mean or collection keyword
     trailing_patterns = (
-        rf"(?:mẫu\s+(?:gồm|có|là|:)|dãy\s+(?:số|giá\s+trị)\s+(?:gồm|có|là|:)?|bộ\s+(?:số|dữ\s+liệu)\s+(?:gồm|có|là|:)?|các\s+(?:số|giá\s+trị)\s+(?:gồm|có|là|:)?)\s*(?:(?:n\s*=\s*)?\d+\s+(?:phần\s+tử|giá\s+trị|số|quan\s+sát|elements?|values?|items?|scores?)\s*(?:gồm|có|là|:)\s*)?(?P<list>(?:[^\n?!]|\.(?=\d))+?){stop_la}",
+        rf"(?:mẫu\s+(?:gồm|có|là|:)|dãy\s+(?:số|giá\s+trị)\s+(?:gồm|có|là|:)?|bộ\s+(?:số|dữ\s+liệu)\s+(?:gồm|có|là|:)?|các\s+(?:số|giá\s+trị)\s+(?:gồm|có|là|:)?)\s*(?:(?:n\s*=\s*)?\d+(?:[.,]\d+)?\s+(?:phần\s+tử|giá\s+trị|số|quan\s+sát|elements?|values?|items?|scores?)\s*(?:gồm|có|là|:)\s*)?(?P<list>(?:[^\n?!]|\.(?=\d))+?){stop_la}",
         rf"(?:trung\s+bình\s+(?:mẫu|cộng)|giá\s+trị\s+trung\s+bình|số\s+trung\s+bình|sample\s+mean|arithmetic\s+(?:mean|average)|mean)"
         rf"(?:\s*\([^)]*\))?\s+(?:của|cho|of|dựa\s+trên|dựa\s+vào)\s+(?:mẫu\s+|dãy\s+số\s+|các\s+số\s+|các\s+giá\s+trị\s+|bộ\s+số\s+|data\s+set\s+|scores\s+)?(?P<list>(?:[^\n?!]|\.(?=\d))+?){stop_la}",
     )
@@ -1642,6 +2019,213 @@ def _resolve_mean_operand(
     return val, None
 
 
+_MEAN_INVALID_QUERY_SCOPE_PAT = re.compile(
+    r"(?:"
+    r"(?:population\s+mean|trung\s+bình\s+(?:cả\s+)?(?:quần|tổng)\s+thể)|"
+    r"(?:chứng\s+minh|suy\s+(?:ra|luận)|khẳng\s+định|kết\s+luận)\s+(?:được\s+)?(?:quan\s+hệ\s+)?nhân\s+quả|"
+    r"proves?\s+causation|"
+    r"đại\s+diện\s+(?:cho\s+)?(?:cả\s+|toàn\s+bộ\s+)?(?:quần|tổng)\s+thể|"
+    r"represents?\s+the\s+(?:entire|whole)\s+population"
+    r")",
+    re.IGNORECASE,
+)
+
+_NON_REAL_SAMPLE_RE = re.compile(
+    r"^(?:nan|[+-]?inf(?:inity)?|[+-]?∞|"
+    r"[+-]?\d+(?:[.,]\d+)?\s*[+-]\s*(?:\d+(?:[.,]\d+)?)?[ij]|"
+    r"[+-]?\d+(?:[.,]\d+)?[ij])$",
+    re.IGNORECASE,
+)
+
+
+def _has_invalid_mean_query_scope(q: str) -> bool:
+    """Return True if query misapplies sample mean to population mean, causation, or full-population inference."""
+    for m in _MEAN_INVALID_QUERY_SCOPE_PAT.finditer(q):
+        tok = m.group(0).casefold()
+        if "population mean" in tok or "quần thể" in tok and "đại diện" not in tok and "population" not in tok:
+            return True
+        if "trung bình" in tok:
+            return True
+        prefix = q[max(0, m.start() - 35) : m.start()].casefold()
+        if not re.search(r"\b(?:không|chưa|chẳng|not|never|nor|neither|without)\b", prefix):
+            return True
+    return False
+
+
+_SAMPLE_N_NUM_PAT = r"(?P<num>[+-−–]?\s*(?:\d+(?:[.,]\d+)?(?:\s*/\s*[+-−–]?\s*\d+(?:[.,]\d+)?)?|[.,]\d+))"
+_SAMPLE_N_UNIT_PAT = (
+    rf"(?:[ \t]*(?P<unit>{_UNIT_SUFFIX_PAT})"
+    rf"(?=(?:[ \t]*(?:[,;.)\]<>=≤≥!?]|$|\bvà\b|\band\b|\bthì\b|\bcho\b|\btính\b|\btìm\b|\bnhưng\b|\bnhân\b))(?![ \t]*=|\.[A-Za-zÀ-ỹ])))?"
+)
+_SAMPLE_N_NUM_END = rf"{_SAMPLE_N_NUM_PAT}{_SAMPLE_N_UNIT_PAT}(?!\.\d|,\d|[A-Za-zÀ-ỹ0-9_])"
+
+_SAMPLE_N_FWD_RE = re.compile(
+    rf"(?<![A-Za-zÀ-ỹ0-9_])n\s*(?P<op><=|≤|>=|≥|<|>|=|\bbằng\b|\blà\b|"
+    rf"\bnhỏ\s+hơn(?:\s+hoặc\s+bằng)?\b|\bbé\s+hơn(?:\s+hoặc\s+bằng)?\b|"
+    rf"\blớn\s+hơn(?:\s+hoặc\s+bằng)?\b|\bkhông\s+(?:lớn|vượt)\s+quá\b|\bkhông\s+(?:nhỏ|bé)\s+hơn\b|"
+    rf"\btối\s+đa(?:\s+(?:là|bằng))?\b|\btối\s+thiểu(?:\s+(?:là|bằng))?\b|\bít\s+nhất(?:\s+(?:là|bằng))?\b)\s*{_SAMPLE_N_NUM_END}",
+    re.IGNORECASE,
+)
+_SAMPLE_N_REV_RE = re.compile(
+    rf"(?:(?<=^)|(?<=[\s,;:(])){_SAMPLE_N_NUM_END}\s*(?P<op><=|≤|>=|≥|<|>|(?<![<>≤≥!])=)\s*n(?![A-Za-zÀ-ỹ0-9_])",
+    re.IGNORECASE,
+)
+_SAMPLE_N_COUNT_PATTERNS: Tuple[Tuple[re.Pattern[str], bool], ...] = (
+    (re.compile(rf"mẫu\s+(?:gồm|có)\s+{_SAMPLE_N_NUM_END}\s+(?:giá\s+trị|số|phần\s+tử)\b", re.IGNORECASE), False),
+    (re.compile(rf"(?:^|[.;?!]\s*)(?P<core>(?:cho\s+|xét\s+|với\s+)?{_SAMPLE_N_NUM_END}\s+(?:giá\s+trị|số|phần\s+tử)\b)", re.IGNORECASE), True),
+)
+
+_REV_OP_FLIP: Dict[str, str] = {"<": ">", "<=": ">=", "≤": ">=", ">": "<", ">=": "<=", "≥": "<=", "=": "="}
+
+
+def _canon_n_operator(raw_op: str) -> str:
+    op = " ".join(_nfc(raw_op).casefold().split())
+    if op in {"<=", "≤"} or "nhỏ hơn hoặc bằng" in op or "bé hơn hoặc bằng" in op or "không lớn quá" in op or "không vượt quá" in op or op.startswith("tối đa"):
+        return "<="
+    if op == "<" or op in {"nhỏ hơn", "bé hơn"}:
+        return "<"
+    if op in {">=", "≥"} or "lớn hơn hoặc bằng" in op or "không nhỏ hơn" in op or "không bé hơn" in op or op.startswith("tối thiểu") or op.startswith("ít nhất"):
+        return ">="
+    if op == ">" or op == "lớn hơn":
+        return ">"
+    return "="
+
+
+def _fraction_floor_ceil(val: Fraction) -> Tuple[int, int]:
+    floor_v = val.numerator // val.denominator
+    ceil_v = -((-val.numerator) // val.denominator)
+    return floor_v, ceil_v
+
+
+def _parse_n_bound_token(raw_num: str, unit: Optional[str]) -> Tuple[Optional[Fraction], Optional[CalcOutcome]]:
+    """Validate and parse a single numeric token for sample count `n`."""
+    if unit:
+        return None, CalcOutcome(
+            topic="mean",
+            status="invalid",
+            answer=f"Số lượng phần tử n không thể mang đơn vị thứ nguyên «{unit}».",
+            reason_code="dimension_mismatch",
+            ledger={"calls": 0, "rule": "mean", "value": "dimension_mismatch"},
+        )
+    parsed = _parse_rational(re.sub(r"\s+", "", raw_num))
+    if parsed is None:
+        return None, CalcOutcome(
+            topic="mean",
+            status="invalid",
+            answer=f"Số lượng phần tử nêu ra ({raw_num.strip()}) không hợp lệ; quy tắc trung bình mẫu yêu cầu số nguyên dương n > 0.",
+            reason_code="invalid_sample_size",
+            ledger={"calls": 0, "rule": "mean", "value": "invalid"},
+        )
+    return parsed, None
+
+
+def _analyze_sample_size_constraints(
+    text: str,
+    *,
+    allow_n_symbol: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOutcome]]:
+    """Parse and validate explicit `n` bounds/counts against positive integers using exact arithmetic."""
+    constraints: List[Tuple[str, Fraction, str, Tuple[int, int], bool]] = []
+    if allow_n_symbol:
+        for m in _SAMPLE_N_FWD_RE.finditer(text):
+            parsed, err = _parse_n_bound_token(m.group("num"), m.group("unit"))
+            if err is not None or parsed is None:
+                return None, err
+            op = _canon_n_operator(m.group("op"))
+            constraints.append((op, parsed, m.group(0).strip(), m.span(), op == "="))
+
+        for m in _SAMPLE_N_REV_RE.finditer(text):
+            if re.search(r"=\s*$", text[max(0, m.start() - 4) : m.start()]):
+                continue
+            parsed, err = _parse_n_bound_token(m.group("num"), m.group("unit"))
+            if err is not None or parsed is None:
+                return None, err
+            op = _REV_OP_FLIP.get(m.group("op"), "=")
+            constraints.append((op, parsed, m.group(0).strip(), m.span(), op == "="))
+
+    for pat, use_core in _SAMPLE_N_COUNT_PATTERNS:
+        for m in pat.finditer(text):
+            parsed, err = _parse_n_bound_token(m.group("num"), m.group("unit"))
+            if err is not None or parsed is None:
+                return None, err
+            span = m.span("core") if use_core else m.span()
+            constraints.append(("=", parsed, m.group("num").strip(), span, True))
+
+    user_min_int: Optional[int] = None
+    user_max_int: Optional[int] = None
+    declared_n: Optional[int] = None
+    bound_labels: List[str] = []
+    spans: List[Tuple[int, int]] = []
+
+    for op, val, label, span, is_exact_decl in constraints:
+        spans.append(span)
+        floor_v, ceil_v = _fraction_floor_ceil(val)
+        if op == "=":
+            if val.denominator != 1 or val <= 0:
+                return None, CalcOutcome(
+                    topic="mean",
+                    status="invalid",
+                    answer=f"Số lượng phần tử nêu ra (n = {_format_conflict_value(val)}) không hợp lệ; quy tắc trung bình mẫu yêu cầu số nguyên dương n > 0.",
+                    reason_code="invalid_sample_size",
+                    ledger={"calls": 0, "rule": "mean", "value": "invalid"},
+                )
+            int_val = val.numerator
+            user_min_int = int_val if user_min_int is None else max(user_min_int, int_val)
+            user_max_int = int_val if user_max_int is None else min(user_max_int, int_val)
+            if is_exact_decl and declared_n is None:
+                declared_n = int_val
+        elif op == ">=":
+            user_min_int = ceil_v if user_min_int is None else max(user_min_int, ceil_v)
+            bound_labels.append(label)
+        elif op == ">":
+            lo = floor_v + 1
+            user_min_int = lo if user_min_int is None else max(user_min_int, lo)
+            bound_labels.append(label)
+        elif op == "<=":
+            user_max_int = floor_v if user_max_int is None else min(user_max_int, floor_v)
+            bound_labels.append(label)
+        elif op == "<":
+            hi = ceil_v - 1
+            user_max_int = hi if user_max_int is None else min(user_max_int, hi)
+            bound_labels.append(label)
+
+    if user_max_int is not None and user_max_int < 1:
+        return None, CalcOutcome(
+            topic="mean",
+            status="invalid",
+            answer="Điều kiện n không hợp lệ: trung bình mẫu yêu cầu số lượng phần tử là số nguyên dương n > 0.",
+            reason_code="invalid_sample_size",
+            ledger={"calls": 0, "rule": "mean", "value": "invalid"},
+        )
+    if user_min_int is not None and user_max_int is not None and user_min_int > user_max_int:
+        return None, CalcOutcome(
+            topic="mean",
+            status="clarify",
+            answer=f"Các điều kiện số lượng phần tử n mâu thuẫn nhau ({', '.join(dict.fromkeys(bound_labels)) or 'n'}).",
+            reason_code="conflicting_parameters",
+            ledger={"calls": 0, "rule": "mean", "value": "conflicting_parameters"},
+        )
+
+    eff_min = max(1, user_min_int) if user_min_int is not None else 1
+    return {
+        "min_int": eff_min,
+        "max_int": user_max_int,
+        "declared_n": declared_n,
+        "bound_labels": bound_labels,
+        "spans": spans,
+    }, None
+
+
+def _check_explicit_sample_size_invalid(
+    text: str,
+    *,
+    allow_n_symbol: bool = True,
+) -> Optional[CalcOutcome]:
+    """Reject explicit sample sizes violating positive-integer `n > 0`."""
+    _, err = _analyze_sample_size_constraints(text, allow_n_symbol=allow_n_symbol)
+    return err
+
+
 def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOutcome]]:
     """Parse and validate a sample-mean query independently of rule lookup."""
     if _MEAN_COMPOUND_OTHER_STATS_RE.search(q):
@@ -1651,6 +2235,15 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
             answer="Câu hỏi yêu cầu thêm đại lượng thống kê khác (như trung vị, yếu vị, phương sai hoặc độ lệch chuẩn) ngoài quy tắc trung bình mẫu đơn lẻ.",
             reason_code="compound_statistic_unsupported",
             ledger={"calls": 0, "rule": "mean", "value": "clarify"},
+        )
+
+    if _has_invalid_mean_query_scope(q):
+        return None, CalcOutcome(
+            topic="mean",
+            status="invalid",
+            answer="Quy tắc đã xác minh chỉ định nghĩa trung bình mẫu (mô tả dữ liệu khi n > 0), không áp dụng cho trung bình quần thể hay suy luận nhân quả/đại diện toàn quần thể.",
+            reason_code="invalid_scope",
+            ledger={"calls": 0, "rule": "mean", "value": "invalid"},
         )
 
     if len(re.findall(r"\[[^\]]*\]", q)) > 1 and _is_example_vs_actual_sample_contrast(q) is None:
@@ -1682,6 +2275,9 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
 
     raw_list, list_span, example_span = _extract_sample_list_with_span(q)
     if raw_list is None:
+        n_err = _check_explicit_sample_size_invalid(q, allow_n_symbol=True)
+        if n_err is not None:
+            return None, n_err
         return None, CalcOutcome(
             topic="mean",
             status="clarify",
@@ -1690,6 +2286,10 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
             ledger={"calls": 0, "rule": "mean", "value": "clarify", "missing": ["các giá trị của mẫu"]},
         )
     if not raw_list.strip():
+        q_outside_empty = _mask_spans(q, [s for s in (list_span, example_span) if s is not None])
+        n_err = _check_explicit_sample_size_invalid(q_outside_empty, allow_n_symbol=True)
+        if n_err is not None:
+            return None, n_err
         return None, CalcOutcome(
             topic="mean",
             status="undefined",
@@ -1728,6 +2328,13 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
         reserved_vars.add("n")
 
     q_outside_list = _mask_spans(q, [s for s in (list_span, example_span) if s is not None])
+    n_constraints, n_err_outside = _analyze_sample_size_constraints(
+        q_outside_list,
+        allow_n_symbol=("n" not in list_symbol_names),
+    )
+    if n_err_outside is not None or n_constraints is None:
+        return None, n_err_outside
+
     assignments, assign_spans, assign_conflicts, _ = _extract_variable_assignments(
         q_outside_list,
         reserved_names=reserved_vars,
@@ -1741,16 +2348,11 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
             ledger={"calls": 0, "rule": "mean", "value": "conflicting_parameters"},
         )
 
-    declared_n_match = re.search(
-        r"(?:\bn\s*=\s*(\d+)|mẫu\s+(?:gồm|có)\s+(\d+)\s+(?:giá\s+trị|số|phần\s+tử)|(?:^|[.;?!]\s*)(?:cho\s+|xét\s+|với\s+)?(\d+)\s+(?:giá\s+trị|số|phần\s+tử)\b)",
-        q_outside_list,
-        re.IGNORECASE,
-    )
-    declared_n: Optional[int] = None
-    declared_n_span: Optional[Tuple[int, int]] = None
-    if declared_n_match and ("n" not in list_symbol_names or declared_n_match.group(1) is None):
-        declared_n = int(declared_n_match.group(1) or declared_n_match.group(2) or declared_n_match.group(3))
-        declared_n_span = declared_n_match.span()
+    declared_n: Optional[int] = n_constraints["declared_n"]
+    n_min_int: int = n_constraints["min_int"]
+    n_max_int: Optional[int] = n_constraints["max_int"]
+    n_bound_labels: List[str] = n_constraints["bound_labels"]
+    n_constraint_spans: List[Tuple[int, int]] = n_constraints["spans"]
 
     values: List[Fraction] = []
     units: List[Optional[str]] = []
@@ -1760,6 +2362,14 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
         if tok in {"...", "…"}:
             variables.append("…")
             continue
+        if _NON_REAL_SAMPLE_RE.fullmatch(tok):
+            return None, CalcOutcome(
+                topic="mean",
+                status="invalid",
+                answer=f"Phần tử «{tok}» không phải số thực; quy tắc trung bình mẫu chỉ áp dụng cho n số thực.",
+                reason_code="non_real_sample_value",
+                ledger={"calls": 0, "rule": "mean", "value": "invalid"},
+            )
         um = _MEAN_UNIT_RE.fullmatch(tok)
         if not um:
             return None, CalcOutcome(
@@ -1828,12 +2438,21 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
             reason_code="count_mismatch",
             ledger={"calls": 0, "rule": "mean", "value": "clarify"},
         )
+    if len(values) < n_min_int or (n_max_int is not None and len(values) > n_max_int):
+        cond_desc = ", ".join(dict.fromkeys(n_bound_labels)) or f"[{n_min_int}, {n_max_int}]"
+        return None, CalcOutcome(
+            topic="mean",
+            status="clarify",
+            answer=f"Điều kiện số lượng phần tử ({cond_desc}) mâu thuẫn với {len(values)} giá trị được cung cấp; cần chỉnh lại mẫu hoặc điều kiện n.",
+            reason_code="count_mismatch",
+            ledger={"calls": 0, "rule": "mean", "value": "clarify"},
+        )
 
     # Parse explicit pre-aggregation and post-aggregation operations outside sample/assignments
     op_spans: List[Tuple[int, int]] = []
     q_ops = _mask_spans(
         q,
-        [s for s in (list_span, example_span, declared_n_span, *assign_spans) if s is not None],
+        [s for s in (list_span, example_span, *n_constraint_spans, *assign_spans) if s is not None],
     )
 
     pre_op_desc: Optional[str] = None
@@ -2035,7 +2654,7 @@ def _parse_mean_query(q: str) -> Tuple[Optional[Dict[str, Any]], Optional[CalcOu
     # Conservative residual validation of complete requested operation
     residual = _mask_spans(
         q,
-        [s for s in (list_span, example_span, declared_n_span, *assign_spans, *op_spans) if s is not None],
+        [s for s in (list_span, example_span, *n_constraint_spans, *assign_spans, *op_spans) if s is not None],
     )
     if pre_op_kind is not None:
         residual = re.sub(
