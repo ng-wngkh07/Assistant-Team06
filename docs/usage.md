@@ -42,7 +42,7 @@ Uploaded sources must produce searchable chunks to be admitted; empty extraction
 
 Model quizzes ask you to choose a missing phrase in the original source passage. Flashcards hide a source phrase for free recall. Both retain the surrounding context and conditions, in the source language. Quizzes include the answer and exact source evidence after you respond. If model output cannot be used, the application labels the extractive fallback. Fallback material is basic reading practice, not a reviewed assessment.
 
-Exact quote validation checks source membership. It does not certify the educational quality of a quiz or its distractors. Review generated materials before using them for assessment. The current browser flow selects a whole document; page scope is also supported by the generation API.
+Exact quote validation checks source membership. It does not certify the educational quality of a quiz or its distractors. Review generated materials before using them for assessment. The current browser flow selects a whole document or an explicit page/passage scope (`POST /api/practice/generate`, `1–5` questions with an optional explicit `topic` filter); `POST /api/learning/generate` and `POST /api/learning/generate/stream` also accept optional `source_document_id`, `source_page_num`, and `source_chunk_id` constraints alongside an explicit topic.
 
 ## Exercises and review
 

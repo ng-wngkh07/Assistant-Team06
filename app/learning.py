@@ -971,9 +971,39 @@ class LearningService:
                         pass
 
             # Intersect with authored_ids when sub-topic focus also matched catalog members, keeping explicit title matches
+            from app.mean_practice import _has_mean_formula_components, _normalize_pdf_column_text, topic_matches_sample_mean
+            sample_mean_extra_ids: set[int] = set()
+            if topic_matches_sample_mean(str(topic or "")):
+                non_authored_focused = [
+                    did for did in focused_ids if did not in authored_ids and did not in matched_ids
+                ]
+                if non_authored_focused:
+                    try:
+                        sc = ",".join("?" for _ in non_authored_focused)
+                        with closing(self.document_lookup.connect()) as db:
+                            by_page: dict[tuple[int, int], list[str]] = {}
+                            for cr in db.execute(
+                                f"SELECT doc_id, page_num, text FROM chunks WHERE doc_id IN ({sc}) ORDER BY doc_id, page_num, chunk_index, id",  # nosec B608
+                                non_authored_focused,
+                            ):
+                                norm_c = _normalize_pdf_column_text(str(cr["text"] or ""), page_num=int(cr["page_num"] or 1))
+                                if _has_mean_formula_components(norm_c):
+                                    sample_mean_extra_ids.add(int(cr["doc_id"]))
+                                    continue
+                                key_dp = (int(cr["doc_id"]), int(cr["page_num"] or 1))
+                                by_page.setdefault(key_dp, []).append(str(cr["text"] or ""))
+                            for (did_p, p_num), segs in by_page.items():
+                                if did_p not in sample_mean_extra_ids and len(segs) > 1:
+                                    joined_p = _normalize_pdf_column_text("\n".join(segs), page_num=p_num)
+                                    if _has_mean_formula_components(joined_p):
+                                        sample_mean_extra_ids.add(did_p)
+                    except Exception:  # nosec B110
+                        pass
             narrowed = [
                 d for d in available
-                if d["id"] in matched_ids or (d["id"] in focused_ids and (not authored_ids or d["id"] in authored_ids))
+                if d["id"] in matched_ids
+                or d["id"] in sample_mean_extra_ids
+                or (d["id"] in focused_ids and (not authored_ids or d["id"] in authored_ids))
             ]
             if narrowed:
                 return _cache_and_return(narrowed)
@@ -990,7 +1020,21 @@ class LearningService:
             remaining_set = set(remaining_ids)
             fts_found_ids: set[int] = set()
             ran_fts = False
-            fts_query = self._fts_phrase_query([str(topic), *(tv for tv in target_variants if any(ord(c) > 127 for c in tv))])
+            custom_bilingual = list(
+                dict.fromkeys(
+                    eq
+                    for eq in (
+                        *expand_topic_focus_terms(topic),
+                        *expand_bilingual_query_terms(str(topic or "")),
+                    )
+                    if eq and _normalize_text(eq) not in QUERY_STOPWORDS and _normalize_text(eq) not in DIRECTIVE_STOPWORDS
+                )
+            )
+            fts_query = self._fts_phrase_query([
+                str(topic),
+                *(tv for tv in target_variants if any(ord(c) > 127 for c in tv)),
+                *custom_bilingual,
+            ])
             try:
                 with closing(self.document_lookup.connect()) as db:
                     if fts_query and self._has_chunks_fts(db):
@@ -1136,19 +1180,36 @@ class LearningService:
         doc_topics_map = self._batch_extract_document_topics(matching_docs)
         doc_focus_counts: dict[int, int] = {}
         authored_pattern = PATTERNS.get(authored[0]) if authored else None
+        from app.mean_practice import (
+            _DICTIONARY_MEAN_HEADWORD_RE,
+            _has_mean_formula_components,
+            _has_mean_operation_only,
+            _normalize_pdf_column_text,
+            topic_matches_sample_mean,
+        )
+        is_sample_mean_query = topic_matches_sample_mean(str(topic or ""))
 
         def relevance_score(raw_text: str, doc_info: dict) -> tuple[int, bool]:
             c_norm = _normalize_text(raw_text)
+            mean_formula_hit = False
+            mean_op_hit = False
+            if is_sample_mean_query:
+                norm_pdf = _normalize_pdf_column_text(raw_text)
+                mean_formula_hit = _has_mean_formula_components(norm_pdf)
+                mean_op_hit = _has_mean_operation_only(norm_pdf)
             bilingual_hits = [
                 eq for eq in bilingual_focus_terms
-                if re.search(r"(?<!\w)" + re.escape(eq) + r"(?!\w)", c_norm)
+                if (eq != "mean" or not is_sample_mean_query or mean_formula_hit or mean_op_hit or bool(_DICTIONARY_MEAN_HEADWORD_RE.search(c_norm)))
+                and re.search(r"(?<!\w)" + re.escape(eq) + r"(?!\w)", c_norm)
             ]
             score = 0
             authored_hits: list[str] = []
             if authored:
                 authored_hits = authored_pattern.findall(c_norm) if authored_pattern is not None else []
                 has_topic_focus_match = bool(
-                    bilingual_hits
+                    mean_formula_hit
+                    or mean_op_hit
+                    or bilingual_hits
                     or any(
                         re.search(r"(?<!\w)" + re.escape(ft) + r"(?!\w)", c_norm)
                         for ft in distinct_focus_terms
@@ -1159,6 +1220,10 @@ class LearningService:
                     return (0, False)
                 hit_count = len(authored_hits) if authored_hits else 1
                 score += (100 + min(4, max(0, hit_count - 1)) * 25) if authored_hits else 70
+            if mean_formula_hit:
+                score += 220
+            elif is_sample_mean_query and mean_op_hit:
+                score += 140
             if topic_variants and any(tv in c_norm for tv in topic_variants):
                 score += 100
             # Strongly reward sub-topic focus terms (e.g. "bayes" for "Xác suất Bayes", "dao ham" for "Đạo hàm")
@@ -1521,6 +1586,64 @@ class LearningService:
             )
         return result
 
+    def _select_scoped_source_passages(
+        self,
+        doc_id: int,
+        page_num: Optional[int],
+        chunk_id: Optional[int],
+        *,
+        topic: Optional[str] = None,
+    ) -> tuple[list[dict], list[dict]]:
+        from app.mean_practice import prioritize_page_passages_for_topic
+
+        searcher = getattr(self, "searcher", None) or getattr(self.practice_service, "searcher", None)
+        if searcher is not None and page_num is not None and hasattr(searcher, "source_page_chunks"):
+            all_page = searcher.source_page_chunks(doc_id, page_num, limit=1000)
+            if chunk_id is not None:
+                selected = [item for item in all_page if int(item.get("chunk_id", -1)) == chunk_id][:1]
+            else:
+                selected = prioritize_page_passages_for_topic(all_page, topic, limit=6)
+            return selected, all_page
+        with closing(self.document_lookup.connect()) as db:
+            if chunk_id is not None:
+                rows = db.execute(
+                    "SELECT id AS chunk_id, doc_id, book_title, filename, page_num, chunk_index, text "
+                    "FROM chunks WHERE doc_id=? AND id=?",
+                    (doc_id, chunk_id),
+                ).fetchall()
+                selected = [dict(r) for r in rows]
+                ctx = selected
+                if selected:
+                    p_num = int(selected[0].get("page_num", 1) or 1)
+                    ctx = [
+                        dict(r)
+                        for r in db.execute(
+                            "SELECT id AS chunk_id, doc_id, book_title, filename, page_num, chunk_index, text "
+                            "FROM chunks WHERE doc_id=? AND page_num=? ORDER BY chunk_index, id",
+                            (doc_id, p_num),
+                        ).fetchall()
+                    ]
+                return selected, ctx
+            if page_num is not None:
+                all_page = [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT id AS chunk_id, doc_id, book_title, filename, page_num, chunk_index, text "
+                        "FROM chunks WHERE doc_id=? AND page_num=? ORDER BY chunk_index, id",
+                        (doc_id, page_num),
+                    ).fetchall()
+                ]
+                return prioritize_page_passages_for_topic(all_page, topic, limit=6), all_page
+            all_doc = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id AS chunk_id, doc_id, book_title, filename, page_num, chunk_index, text "
+                    "FROM chunks WHERE doc_id=? ORDER BY page_num, chunk_index, id LIMIT 24",
+                    (doc_id,),
+                ).fetchall()
+            ]
+            return all_doc, all_doc
+
     def generate(
         self,
         topic: str,
@@ -1531,26 +1654,63 @@ class LearningService:
         model: Optional[str] = None,
         reuse_verified_bank: Optional[bool] = None,
         on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
+        source_document_id: Optional[int] = None,
+        source_page_num: Optional[int] = None,
+        source_chunk_id: Optional[int] = None,
     ) -> dict[str, Any]:
         passage_limit = max(12 if difficulty == "hard" else 6, min(18, max(1, int(count or 3)) + 6))
-        selected_passages = self._select_topic_passages(
-            topic, difficulty=difficulty, weak_topics=weak_topics, limit=passage_limit,
-        )
+        context_passages: Optional[list[dict]] = None
+        if source_document_id is not None:
+            selected_passages, context_passages = self._select_scoped_source_passages(
+                source_document_id, source_page_num, source_chunk_id, topic=topic
+            )
+            if not selected_passages:
+                raise PracticeGenerationError("Không tìm thấy đoạn văn bản trong nguồn đã chọn.")
+        else:
+            selected_passages = self._select_topic_passages(
+                topic, difficulty=difficulty, weak_topics=weak_topics, limit=passage_limit,
+            )
+            page_keys = list(
+                dict.fromkeys(
+                    (int(p["doc_id"]), int(p["page_num"]))
+                    for p in selected_passages
+                    if isinstance(p, dict) and p.get("doc_id") is not None and p.get("page_num") is not None
+                )
+            )
+            if page_keys:
+                try:
+                    with closing(self.document_lookup.connect()) as db:
+                        ctx_rows: list[dict] = []
+                        for did_p, p_num in page_keys:
+                            ctx_rows.extend(
+                                dict(r)
+                                for r in db.execute(
+                                    "SELECT id AS chunk_id, doc_id, book_title, filename, page_num, chunk_index, text "
+                                    "FROM chunks WHERE doc_id=? AND page_num=? ORDER BY chunk_index, id",
+                                    (did_p, p_num),
+                                ).fetchall()
+                            )
+                        if ctx_rows:
+                            context_passages = ctx_rows
+                except Exception:  # nosec B110
+                    pass
         extra_kwargs: dict[str, Any] = (
             {"reuse_verified_bank": reuse_verified_bank}
             if reuse_verified_bank is not None
             else {}
         )
+        gen_params = inspect.signature(self.practice_service.generate_from_passages).parameters
+        has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in gen_params.values())
         if on_progress is not None:
             try:
-                gen_params = inspect.signature(self.practice_service.generate_from_passages).parameters
-                if "on_progress" in gen_params or any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD
-                    for param in gen_params.values()
-                ):
+                if "on_progress" in gen_params or has_varkw:
                     extra_kwargs["on_progress"] = on_progress
             except (TypeError, ValueError):
                 pass
+        if has_varkw or "explicit_topic" in gen_params:
+            extra_kwargs["explicit_topic"] = topic
+        if context_passages is not None and (has_varkw or "context_passages" in gen_params):
+            extra_kwargs["context_passages"] = context_passages
         return self.practice_service.generate_from_passages(
             passages=selected_passages,
             count=count,

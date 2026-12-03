@@ -9,13 +9,13 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from app.dialogue import DialogueBusyError, acquire_inference
 from app.exercise_pdf import generate_exercise_worksheet_pdf
 from app.gpu_lock import GPUBusyError
-from app.input_policy import validate_topic_input
+from app.input_policy import BIDI_OVERRIDES, validate_topic_input
 from app.practice import PracticeGenerationError, PracticeSessionNotFound
 from app.response_projection import project_public_response, sanitize_error_detail
 from app.runtime_health import runtime_failure_message
@@ -55,6 +55,31 @@ def _on_progress_kwargs(target_fn: Any, callback: Any) -> dict[str, Any]:
     return {}
 
 
+def _signature_accepted_kwargs(target_fn: Any, **kwargs: Any) -> dict[str, Any]:
+    """Forward non-None optional kwargs only when the target callable accepts them."""
+    filtered = {k: v for k, v in kwargs.items() if v is not None}
+    if not filtered:
+        return {}
+    try:
+        params = inspect.signature(target_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw:
+        return filtered
+    return {k: v for k, v in filtered.items() if k in params}
+
+
+def _validate_optional_topic_value(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    if isinstance(v, str) and not v.strip():
+        if any(0xD800 <= ord(c) <= 0xDFFF or ord(c) < 32 and ord(c) not in (9, 10, 13) or ord(c) == 127 or c in BIDI_OVERRIDES for c in v):
+            return validate_topic_input(v)
+        return None
+    return validate_topic_input(v)
+
+
 def _map_learning_http_error(
     exc: Exception,
     *,
@@ -91,9 +116,16 @@ class PracticeGenerateRequest(BaseModel):
     source_document_id: int = Field(ge=1)
     source_page_num: int = Field(ge=1)
     source_chunk_id: Optional[int] = Field(default=None, ge=1)
-    count: int = Field(default=3, ge=1, le=3)
+    count: int = Field(default=3, ge=1, le=5)
+    topic: Optional[str] = None
+    difficulty: Optional[Literal["easy", "medium", "hard"]] = None
     processing_level: Optional[str] = "careful"
     refresh: bool = False
+
+    @field_validator("topic")
+    @classmethod
+    def validate_topic(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_optional_topic_value(v)
 
 
 class PracticeAnswerRequest(BaseModel):
@@ -111,6 +143,9 @@ class LearningGenerateRequest(BaseModel):
     model: Optional[str] = None
     processing_level: Optional[str] = "careful"
     refresh: bool = False
+    source_document_id: Optional[int] = Field(default=None, ge=1)
+    source_page_num: Optional[int] = Field(default=None, ge=1)
+    source_chunk_id: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("topic")
     @classmethod
@@ -125,6 +160,12 @@ class LearningGenerateRequest(BaseModel):
                 raise ValueError("Danh sách chủ đề còn yếu tối đa 20 mục.")
             return [validate_topic_input(item) for item in v]
         return v
+
+    @model_validator(mode="after")
+    def validate_source_scope(self) -> "LearningGenerateRequest":
+        if (self.source_page_num is not None or self.source_chunk_id is not None) and self.source_document_id is None:
+            raise ValueError("Cần chọn source_document_id khi chỉ định trang hoặc đoạn nguồn.")
+        return self
 
 
 class LearningExercisesRequest(BaseModel):
@@ -174,6 +215,11 @@ async def generate_practice(req: PracticeGenerateRequest):
                 model=_srv.DEFAULT_CHAT_MODEL,
                 source_chunk_id=req.source_chunk_id,
                 **_bank_refresh_kwargs(_srv.practice_service.generate, req.refresh),
+                **_signature_accepted_kwargs(
+                    _srv.practice_service.generate,
+                    topic=req.topic,
+                    difficulty=req.difficulty,
+                ),
             )
 
     try:
@@ -251,9 +297,27 @@ async def get_learning_topics():
     return project_public_response(await run_in_threadpool(_srv.learning_service.topics))
 
 
+async def _validate_learning_source_scope(req: LearningGenerateRequest) -> None:
+    if req.source_document_id is None:
+        return
+    from app import server as _srv
+    from app.routes.document_routes import _require_fresh_document
+
+    document = await run_in_threadpool(
+        _require_fresh_document,
+        _srv.document_lookup,
+        doc_id=req.source_document_id,
+        default_404="Không tìm thấy trang nguồn đã chọn.",
+        conflict_on_missing=True,
+    )
+    if req.source_page_num is not None and req.source_page_num > document["total_pages"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy trang nguồn đã chọn.")
+
+
 @router.post("/api/learning/generate")
 async def generate_learning(req: LearningGenerateRequest):
     from app import server as _srv
+    await _validate_learning_source_scope(req)
 
     def run_generation():
         with acquire_inference(_srv.dialogue_gate), _srv.gpu_coordinator.acquire_for_inference():
@@ -265,6 +329,12 @@ async def generate_learning(req: LearningGenerateRequest):
                 weak_topics=req.weak_topics,
                 model=_srv.DEFAULT_CHAT_MODEL,
                 **_bank_refresh_kwargs(_srv.learning_service.generate, req.refresh),
+                **_signature_accepted_kwargs(
+                    _srv.learning_service.generate,
+                    source_document_id=req.source_document_id,
+                    source_page_num=req.source_page_num,
+                    source_chunk_id=req.source_chunk_id,
+                ),
             )
 
     try:
@@ -276,6 +346,7 @@ async def generate_learning(req: LearningGenerateRequest):
 @router.post("/api/learning/generate/stream")
 async def generate_learning_stream(req: LearningGenerateRequest):
     from app import server as _srv
+    await _validate_learning_source_scope(req)
 
     async def event_generator():
         loop = asyncio.get_running_loop()
@@ -306,6 +377,12 @@ async def generate_learning_stream(req: LearningGenerateRequest):
                         model=_srv.DEFAULT_CHAT_MODEL,
                         **_bank_refresh_kwargs(_srv.learning_service.generate, req.refresh),
                         **_on_progress_kwargs(_srv.learning_service.generate, on_progress),
+                        **_signature_accepted_kwargs(
+                            _srv.learning_service.generate,
+                            source_document_id=req.source_document_id,
+                            source_page_num=req.source_page_num,
+                            source_chunk_id=req.source_chunk_id,
+                        ),
                     )
                 complete_event = {
                     "type": "complete",

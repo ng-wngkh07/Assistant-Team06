@@ -6,6 +6,7 @@ import re
 from typing import Any, Optional
 
 from app.math_choices import _polynomial, equivalent_choice_pair
+from app.mean_practice import source_sample_mean_proposals, verify_sample_mean_question
 from app.practice_proof import potential_choice_collision
 
 
@@ -14,6 +15,8 @@ __all__ = [
     "source_conditional_prob_proposals",
     "source_derivative_proposals",
     "source_hard_multistep_proposals",
+    "source_sample_mean_proposals",
+    "verify_sample_mean_question",
 ]
 
 

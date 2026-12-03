@@ -106,6 +106,33 @@ def is_src_auto_watch_enabled() -> bool:
     return _bool_setting("STUDY_SRC_AUTO_WATCH", False, fallback_name="AGENT_SRC_AUTO_WATCH")
 
 
+# Deterministic source-bound QA calculation topic toggles (area & entropy stay closed until verified sources exist).
+QA_CALC_TOPIC_DEFAULTS = {
+    "area": False,
+    "mean": False,
+    "entropy": False,
+    "taxi": True,
+}
+QA_CALC_TOPIC_ENV_NAMES = {
+    "area": "STUDY_QA_CALC_AREA",
+    "mean": "STUDY_QA_CALC_MEAN",
+    "entropy": "STUDY_QA_CALC_ENTROPY",
+    "taxi": "STUDY_QA_CALC_TAXI",
+}
+STUDY_QA_CALC_AREA = _bool_setting(QA_CALC_TOPIC_ENV_NAMES["area"], QA_CALC_TOPIC_DEFAULTS["area"])
+STUDY_QA_CALC_MEAN = _bool_setting(QA_CALC_TOPIC_ENV_NAMES["mean"], QA_CALC_TOPIC_DEFAULTS["mean"])
+STUDY_QA_CALC_ENTROPY = _bool_setting(QA_CALC_TOPIC_ENV_NAMES["entropy"], QA_CALC_TOPIC_DEFAULTS["entropy"])
+STUDY_QA_CALC_TAXI = _bool_setting(QA_CALC_TOPIC_ENV_NAMES["taxi"], QA_CALC_TOPIC_DEFAULTS["taxi"])
+
+
+def get_qa_calc_topic_settings() -> dict[str, bool]:
+    """Return effective per-topic QA calculation toggles from the current process environment."""
+    return {
+        topic: _bool_setting(QA_CALC_TOPIC_ENV_NAMES[topic], default)
+        for topic, default in QA_CALC_TOPIC_DEFAULTS.items()
+    }
+
+
 # Server settings
 SERVER_HOST = os.getenv("HOST", "127.0.0.1")
 SERVER_PORT = int(os.getenv("PORT", "8000"))

@@ -38,6 +38,18 @@ from app.gpu_lock import GPUBusyError, IndexingCancelledError
 from app.answer_modes import validate_mode_format, get_mode_retry_prompt, validate_compare_mode
 from app.token_counter import get_exact_token_counter
 from app.source_consistency import differing_value_reference_signatures, inconsistent_prime_extraction_example
+from app.qa_calc import (
+    _has_explicit_source_page_scope,
+    classify_calc_query,
+    find_calc_source,
+    has_exact_calc_source,
+    has_matching_linked_solution,
+    has_matching_worked_calculation,
+    has_matching_worked_example_or_solution,
+    resolve_enabled_calc_topics,
+    solve_calc_query,
+    taxi_needs_source_expansion,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -672,10 +684,17 @@ def normalize_evidence_bound_comparisons(item_text: str, cited_sources: list[str
 
 
 class PsychologyAgent:
-    def __init__(self, searcher: Optional[HybridSearcher] = None, ollama: Optional[OllamaClient] = None, translator: Optional[LocalTranslator] = None):
+    def __init__(
+        self,
+        searcher: Optional[HybridSearcher] = None,
+        ollama: Optional[OllamaClient] = None,
+        translator: Optional[LocalTranslator] = None,
+        calc_topics: Optional[Dict[str, bool]] = None,
+    ):
         self.searcher = searcher if searcher is not None else HybridSearcher()
         self.ollama = ollama if ollama is not None else OllamaClient()
         self.translator = translator if translator is not None else LocalTranslator()
+        self.calc_topics = dict(calc_topics) if calc_topics is not None else None
         self._last_topic_routing = None
 
     @property
@@ -697,6 +716,7 @@ class PsychologyAgent:
         isolate_context: bool = False,
         processing_level: str = "standard",
         material_id: Optional[str] = None,
+        calc_topics: Optional[Dict[str, bool]] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """
         Stream agent response with safety checks, context retrieval, and Ollama generation.
@@ -768,12 +788,16 @@ class PsychologyAgent:
             return
 
         # 4. Dialogue and bounded followup resolution
+        effective_calc_topics = resolve_enabled_calc_topics(
+            calc_topics if calc_topics is not None else getattr(self, "calc_topics", None)
+        )
+        raw_calc_intent = classify_calc_query(query, enabled_topics=effective_calc_topics)
         effective_chat_history = None if isolate_context else chat_history
         short_reply, resolved_query = dialogue_intent(query, effective_chat_history)
         if short_reply:
             is_clarification = "khái niệm hoặc tình huống nào" in short_reply or "chủ đề sẽ giúp tôi" in short_reply
-            if source_page and is_clarification:
-                # Page context anchors the demonstrative question; proceed to search selected page
+            if is_clarification and (source_page or raw_calc_intent is not None):
+                # Page context or self-contained calculation anchors the query; proceed without premature exit
                 resolved_query = query
             else:
                 yield {"type": "token", "content": short_reply}
@@ -785,7 +809,12 @@ class PsychologyAgent:
                     "search_scope": search_scope,
                 }
                 return
+        elif raw_calc_intent is not None and raw_calc_intent.self_contained:
+            # Self-contained calculation queries must not inherit prior-turn numbers or text
+            resolved_query = query
 
+        calc_intent = classify_calc_query(resolved_query, enabled_topics=effective_calc_topics)
+        calc_retrieval = calc_intent is not None
         search_query = normalize_query(resolved_query)
         if not re.search(r"\w", search_query, re.UNICODE):
             clarification_msg = "Vui lòng nhập câu hỏi hoặc nêu khái niệm, định lý bạn muốn tìm hiểu."
@@ -806,7 +835,9 @@ class PsychologyAgent:
         effective_top_k = min(12, max(top_k, 10)) if is_broad else top_k
 
         is_legacy_compare = (answer_mode in ("compare", "comparison"))
-        compare_concepts = extract_compare_concepts(query, is_legacy_compare=is_legacy_compare)
+        compare_concepts = (
+            None if calc_retrieval else extract_compare_concepts(query, is_legacy_compare=is_legacy_compare)
+        )
         has_multi_compare_cue = bool(
             "," in query
             or ";" in query
@@ -816,7 +847,7 @@ class PsychologyAgent:
                 flags=re.I,
             )
         )
-        if not compare_concepts and answer_mode == "compare":
+        if not calc_retrieval and not compare_concepts and answer_mode == "compare":
             if has_multi_compare_cue:
                 is_broad = True
                 effective_top_k = min(12, max(top_k, 10))
@@ -901,22 +932,67 @@ class PsychologyAgent:
                     }
                     return
 
+        explicit_query_page = (
+            calc_intent.requested_page
+            if (calc_intent is not None and calc_intent.requested_page is not None and _has_explicit_source_page_scope(resolved_query))
+            else None
+        )
+        retrieval_top_k = (
+            max(effective_top_k, 24 if source_page else 12)
+            if calc_intent is not None else
+            effective_top_k
+        )
+
+        def _merge_calc_chunks(base: List[Dict[str, Any]], extra: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            merged = list(base)
+            seen = {
+                (c.get("doc_id"), c.get("material_id"), c.get("page_num"), c.get("chunk_index"), c.get("text", "")[:80])
+                for c in merged
+            }
+            for c in extra or ():
+                ckey = (c.get("doc_id"), c.get("material_id"), c.get("page_num"), c.get("chunk_index"), c.get("text", "")[:80])
+                if ckey not in seen:
+                    seen.add(ckey)
+                    merged.append(c)
+            return merged
+
         topic_routing_snapshot: Optional[Dict[str, Any]] = None
         try:
             if material_id:
                 from app import server as _srv
                 target_page = source_page[1] if source_page else None
+                priv_k = max(retrieval_top_k, 20) if calc_retrieval else retrieval_top_k
                 retrieved_chunks = _srv.study_material_manager.search_private(
                     material_id=material_id,
                     query=search_query,
                     page_num=target_page,
-                    top_k=effective_top_k,
+                    top_k=priv_k,
                 )
+                if (
+                    calc_intent is not None
+                    and not has_exact_calc_source(calc_intent.topic, retrieved_chunks, query=resolved_query)
+                    and not has_matching_worked_example_or_solution(
+                        calc_intent.topic,
+                        query,
+                        retrieved_chunks,
+                        resolved_query=resolved_query,
+                        allow_prose_worked=True,
+                    )
+                    and calc_intent.retrieval_query != search_query
+                ):
+                    extra_priv = _srv.study_material_manager.search_private(
+                        material_id=material_id,
+                        query=calc_intent.retrieval_query,
+                        page_num=target_page,
+                        top_k=priv_k,
+                    )
+                    if extra_priv:
+                        retrieved_chunks = _merge_calc_chunks(retrieved_chunks, extra_priv)
                 topic_routing_snapshot = None
             elif source_page:
-                retrieved_chunks = self.searcher.source_page_chunks(*source_page, limit=effective_top_k)
+                retrieved_chunks = self.searcher.source_page_chunks(*source_page, limit=retrieval_top_k)
                 topic_routing_snapshot = None
-            elif compare_concepts:
+            elif not calc_retrieval and compare_concepts:
                 c1, c2 = compare_concepts
                 chunks_c1 = self.searcher.search_hybrid(
                     query=c1,
@@ -948,7 +1024,7 @@ class PsychologyAgent:
                             combined.append(sc)
                 retrieved_chunks = combined[:effective_top_k]
                 topic_routing_snapshot = getattr(self.searcher, "last_topic_routing", None)
-            elif is_broad:
+            elif not calc_retrieval and is_broad:
                 facets = extract_query_facets(query, search_query)
                 all_facet_chunks = []
                 seen_chunk_keys = set()
@@ -971,12 +1047,61 @@ class PsychologyAgent:
             else:
                 retrieved_chunks = self.searcher.search_hybrid(
                     query=search_query,
-                    top_k=effective_top_k,
+                    top_k=retrieval_top_k,
                     embed_model=embed_model,
-                    is_broad=is_broad,
+                    is_broad=False if calc_retrieval else is_broad,
                     document_id=source_document_id,
                 )
                 topic_routing_snapshot = getattr(self.searcher, "last_topic_routing", None)
+                def _needs_calc_rule_lookup() -> bool:
+                    return (
+                        calc_intent is not None
+                        and not has_exact_calc_source(calc_intent.topic, retrieved_chunks, query=resolved_query)
+                        and not has_matching_worked_example_or_solution(
+                            calc_intent.topic,
+                            query,
+                            retrieved_chunks,
+                            resolved_query=resolved_query,
+                            allow_prose_worked=True,
+                        )
+                    )
+
+                if _needs_calc_rule_lookup():
+                    if calc_intent.retrieval_query != search_query:
+                        supp_chunks = self.searcher.search_hybrid(
+                            query=calc_intent.retrieval_query,
+                            top_k=max(retrieval_top_k, 16),
+                            embed_model=embed_model,
+                            is_broad=False,
+                            document_id=source_document_id,
+                        )
+                        if supp_chunks:
+                            retrieved_chunks = _merge_calc_chunks(retrieved_chunks, supp_chunks)
+                            topic_routing_snapshot = getattr(self.searcher, "last_topic_routing", None) or topic_routing_snapshot
+                    if _needs_calc_rule_lookup() and _accepts_params(self.searcher.search_hybrid, "enable_topic_routing"):
+                        fallback_chunks = self.searcher.search_hybrid(
+                            query=calc_intent.retrieval_query,
+                            top_k=max(retrieval_top_k, 16),
+                            embed_model=embed_model,
+                            is_broad=False,
+                            document_id=source_document_id,
+                            enable_topic_routing=False,
+                        )
+                        if fallback_chunks:
+                            retrieved_chunks = _merge_calc_chunks(retrieved_chunks, fallback_chunks)
+                            topic_routing_snapshot = getattr(self.searcher, "last_topic_routing", None) or topic_routing_snapshot
+                        if _needs_calc_rule_lookup() and calc_intent.retrieval_query != search_query:
+                            fallback_user_chunks = self.searcher.search_hybrid(
+                                query=search_query,
+                                top_k=max(retrieval_top_k, 16),
+                                embed_model=embed_model,
+                                is_broad=False,
+                                document_id=source_document_id,
+                                enable_topic_routing=False,
+                            )
+                            if fallback_user_chunks:
+                                retrieved_chunks = _merge_calc_chunks(retrieved_chunks, fallback_user_chunks)
+                                topic_routing_snapshot = getattr(self.searcher, "last_topic_routing", None) or topic_routing_snapshot
 
             self._last_topic_routing = topic_routing_snapshot
 
@@ -1030,7 +1155,11 @@ class PsychologyAgent:
 
         retrieval_reason = None
         if not retrieved_chunks:
-            retrieval_reason = "page_empty" if search_scope["kind"] == "page" else "no_results"
+            if not calc_retrieval or search_scope["kind"] in ("page", "material_page"):
+                retrieval_reason = "page_empty" if search_scope["kind"] in ("page", "material_page") else "no_results"
+        elif calc_retrieval:
+            # Source-bound calculation branches enforce strict rule matching inside solve_calc_query
+            retrieval_reason = None
         elif source_page:
             # When a specific page is selected, check if that page actually contains evidence for the query
             generic_page_request = bool(re.search(
@@ -1074,7 +1203,7 @@ class PsychologyAgent:
             retrieval_reason = "low_relevance"
             retrieved_chunks = []
 
-        if not retrieved_chunks:
+        if not retrieved_chunks and (not calc_retrieval or retrieval_reason is not None):
             suggested_actions = build_suggested_actions(retrieval_reason or "no_results", search_scope)
             message = insufficient_evidence_message(retrieval_reason or "no_results", search_scope)
             yield {"type": "token", "content": message}
@@ -1100,6 +1229,7 @@ class PsychologyAgent:
         if (
             not is_private_retrieval
             and not source_page
+            and explicit_query_page is None
             and not is_attached_doc_query
             and hasattr(self.searcher, "expand_page_context")
             and callable(getattr(self.searcher, "expand_page_context"))
@@ -1145,6 +1275,49 @@ class PsychologyAgent:
             except Exception as ex:
                 logger.warning("Neighboring context expansion failed, keeping anchors: %s", ex)
 
+        if (
+            calc_intent is not None
+            and not is_private_retrieval
+            and not source_page
+            and hasattr(self.searcher, "source_page_chunks")
+            and callable(getattr(self.searcher, "source_page_chunks"))
+            and not has_matching_worked_example_or_solution(
+                calc_intent.topic,
+                query,
+                retrieved_chunks,
+                resolved_query=resolved_query,
+                allow_prose_worked=True,
+            )
+        ):
+            try:
+                src_for_expand = find_calc_source(calc_intent.topic, retrieved_chunks, query=resolved_query)
+                expand_pages: List[Tuple[int, int]] = []
+                if (
+                    src_for_expand is not None
+                    and calc_intent.topic == "taxi"
+                    and isinstance(src_for_expand.get("doc_id"), int)
+                    and isinstance(src_for_expand.get("page_num"), int)
+                    and taxi_needs_source_expansion(resolved_query, src_for_expand, retrieved_chunks)
+                ):
+                    expand_pages.append((src_for_expand["doc_id"], src_for_expand["page_num"]))
+                elif explicit_query_page is not None and src_for_expand is None:
+                    seen_doc_ids: set[int] = set()
+                    for chunk in retrieved_chunks:
+                        did = chunk.get("doc_id")
+                        if (
+                            isinstance(did, int)
+                            and chunk.get("page_num") == explicit_query_page
+                            and did not in seen_doc_ids
+                        ):
+                            seen_doc_ids.add(did)
+                            expand_pages.append((did, explicit_query_page))
+                for exp_doc_id, exp_page in expand_pages:
+                    same_page_chunks = self.searcher.source_page_chunks(exp_doc_id, exp_page, limit=24)
+                    if same_page_chunks:
+                        retrieved_chunks = _merge_calc_chunks(retrieved_chunks, same_page_chunks)
+            except Exception as ex:
+                logger.warning("Same-page calculation chunk expansion failed: %s", ex)
+
         # Document-overview chunks are read directly, and context expansion can
         # add new chunks. Attach their page quality before any text reaches the
         # model. A warning alone cannot make a malformed formula trustworthy.
@@ -1162,6 +1335,11 @@ class PsychologyAgent:
 
             if source_page is not None:
                 blocked_visual = any(_has_unverified_visual(c) for c in retrieved_chunks)
+            elif explicit_query_page is not None and any(
+                c.get("page_num") == explicit_query_page and _has_unverified_visual(c)
+                for c in retrieved_chunks
+            ):
+                blocked_visual = True
             else:
                 safe_visual_chunks = [c for c in retrieved_chunks if not _has_unverified_visual(c)]
                 if safe_visual_chunks:
@@ -1255,6 +1433,158 @@ class PsychologyAgent:
                 citations_by_id[f'S{idx}']['doc_id'] = c['doc_id']
                 if str(c.get('filename', '')).casefold().endswith('.pdf'):
                     citations_by_id[f'S{idx}']['pdf_url'] = f"/api/documents/{c['doc_id']}/pdf#page={c['page_num']}"
+
+        if calc_intent is not None:
+            has_linked_solution = has_matching_linked_solution(
+                query,
+                retrieved_chunks,
+                resolved_query=resolved_query,
+            )
+            calc_outcome = None
+            if not has_linked_solution:
+                calc_outcome = solve_calc_query(
+                    resolved_query,
+                    retrieved_chunks,
+                    enabled_topics=effective_calc_topics,
+                    topic_override=calc_intent.topic,
+                )
+            if (
+                calc_outcome is not None
+                and calc_outcome.status in ("answer", "no_approved_rule")
+                and has_matching_worked_calculation(
+                    calc_intent.topic,
+                    query,
+                    retrieved_chunks,
+                    resolved_query=resolved_query,
+                    allow_prose_worked=(calc_outcome.status == "no_approved_rule"),
+                )
+            ):
+                calc_outcome = None
+            if calc_outcome is not None:
+                cited_list: List[Dict[str, Any]] = []
+                if calc_outcome.citation_chunk is not None:
+                    mc = calc_outcome.citation_chunk
+                    matched_sid = None
+                    mc_key = (
+                        mc.get("doc_id"),
+                        mc.get("material_id"),
+                        mc.get("page_num"),
+                        mc.get("chunk_index"),
+                        mc.get("text", "")[:120],
+                    )
+                    for idx, chunk in enumerate(retrieved_chunks, 1):
+                        ck_key = (
+                            chunk.get("doc_id"),
+                            chunk.get("material_id"),
+                            chunk.get("page_num"),
+                            chunk.get("chunk_index"),
+                            chunk.get("text", "")[:120],
+                        )
+                        if ck_key == mc_key:
+                            matched_sid = f"S{idx}"
+                            break
+                    if matched_sid and matched_sid in citations_by_id:
+                        cit = dict(citations_by_id[matched_sid])
+                    else:
+                        cit = {
+                            "book_title": mc.get("book_title", ""),
+                            "filename": mc.get("filename", ""),
+                            "page_num": mc.get("page_num"),
+                            "chunk_index": mc.get("chunk_index"),
+                            "snippet": (mc.get("text", "")[:300] + ("..." if len(mc.get("text", "")) > 300 else "")),
+                            "snippet_vi": "",
+                            "score": mc.get("hybrid_score", mc.get("fts_score", 0.0)),
+                        }
+                        if mc.get("page_quality"):
+                            cit["page_quality"] = mc["page_quality"]
+                        if mc.get("material_id"):
+                            cit["material_id"] = mc["material_id"]
+                            cit["is_private"] = True
+                            cit["download_url"] = mc.get(
+                                "download_url", f"/api/materials/download?material_id={mc['material_id']}"
+                            )
+                        elif isinstance(mc.get("doc_id"), int):
+                            cit["doc_id"] = mc["doc_id"]
+                            if str(mc.get("filename", "")).casefold().endswith(".pdf"):
+                                cit["pdf_url"] = f"/api/documents/{mc['doc_id']}/pdf#page={mc.get('page_num')}"
+                    cit["id"] = "S1"
+                    claim_text = " ".join(calc_outcome.answer.replace("[S1]", "").split())
+                    cit["claims"] = [claim_text] if claim_text else []
+                    cit["evidence_quotes"] = [calc_outcome.rule_quote] if calc_outcome.rule_quote else []
+                    cited_list = [cit]
+
+                calc_review_notice = None
+                if any(c.get("page_quality", {}).get("needs_review") for c in cited_list):
+                    calc_review_notice = (
+                        "Lưu ý: Một số trang tài liệu nguồn có cảnh báo chất lượng bản quét hoặc nội dung một phần; "
+                        "người học nên đối chiếu trực tiếp với trang tài liệu gốc."
+                    )
+
+                if calc_outcome.status == "no_approved_rule":
+                    reason = calc_outcome.reason_code or "no_approved_rule"
+                    yield {"type": "token", "content": calc_outcome.answer}
+                    yield {
+                        "type": "done",
+                        "citations": [],
+                        "response_kind": "insufficient_evidence",
+                        "insufficient_reason": reason,
+                        "answer_mode": answer_mode,
+                        "processing_level": processing_level,
+                        "resolved_processing_level": resolved_level,
+                        "search_scope": search_scope,
+                        "suggested_actions": build_suggested_actions("no_results", search_scope),
+                        "message": calc_outcome.answer,
+                        "generation_calls": 0,
+                        "check_status": "not_checked",
+                        "topic_routing": getattr(self, "_last_topic_routing", None),
+                        "calc_ledger": calc_outcome.ledger,
+                    }
+                    return
+
+                if calc_outcome.status in ("answer", "undefined") and cited_list:
+                    yield {"type": "citations", "citations": cited_list}
+                    yield {"type": "token", "content": calc_outcome.answer}
+                    yield {
+                        "type": "done",
+                        "citations": cited_list,
+                        "is_truncated": False,
+                        "is_broad": is_broad,
+                        "response_kind": "answer",
+                        "failure_reason": None,
+                        "answer_mode": answer_mode,
+                        "processing_level": processing_level,
+                        "resolved_processing_level": resolved_level,
+                        "suggest_careful": False,
+                        "careful_suggestion": None,
+                        "generation_calls": 0,
+                        "check_status": "verified",
+                        "search_scope": search_scope,
+                        "review_notice": calc_review_notice,
+                        "topic_routing": getattr(self, "_last_topic_routing", None),
+                        "calc_ledger": calc_outcome.ledger,
+                    }
+                    return
+
+                yield {"type": "token", "content": calc_outcome.answer}
+                yield {
+                    "type": "done",
+                    "citations": [],
+                    "response_kind": "clarification",
+                    "failure_reason": None,
+                    "insufficient_reason": calc_outcome.reason_code,
+                    "answer_mode": answer_mode,
+                    "processing_level": processing_level,
+                    "resolved_processing_level": resolved_level,
+                    "suggest_careful": False,
+                    "careful_suggestion": None,
+                    "generation_calls": 0,
+                    "check_status": "not_checked",
+                    "search_scope": search_scope,
+                    "review_notice": None,
+                    "topic_routing": getattr(self, "_last_topic_routing", None),
+                    "calc_ledger": calc_outcome.ledger,
+                }
+                return
 
         # 4. Context Sufficiency Check
         # 5. Build Augmented Prompt with Context Packing (no artificial 900-char truncation)
@@ -2920,6 +3250,7 @@ class PsychologyAgent:
         isolate_context: bool = False,
         processing_level: str = "standard",
         material_id: Optional[str] = None,
+        calc_topics: Optional[Dict[str, bool]] = None,
     ) -> Dict[str, Any]:
         """Synchronous query processor returning full text, citations, and retrieval trace."""
         tokens = []
@@ -2956,6 +3287,7 @@ class PsychologyAgent:
         check_status = "not_checked"
         failure_reason = None
         review_notice = None
+        calc_ledger = None
 
         for event in self.process_query_stream(
             query=query,
@@ -2970,6 +3302,7 @@ class PsychologyAgent:
             isolate_context=isolate_context,
             processing_level=processing_level,
             material_id=material_id,
+            calc_topics=calc_topics,
             **({'source_page':source_page} if source_page else {}),
         ):
             if event["type"] == "token":
@@ -2997,6 +3330,8 @@ class PsychologyAgent:
                 gen_calls = event.get("generation_calls", gen_calls)
                 check_status = event.get("check_status", "not_checked")
                 review_notice = event.get("review_notice")
+                if "calc_ledger" in event:
+                    calc_ledger = event["calc_ledger"]
             elif event["type"] == "error":
                 error = event.get("content", "Lượt xử lý chưa hoàn tất")
                 response_kind = event.get("response_kind", "technical_error")
@@ -3033,6 +3368,7 @@ class PsychologyAgent:
             "check_status": check_status,
             "review_notice": review_notice,
             "topic_routing": getattr(self, "_last_topic_routing", None),
+            **({"calc_ledger": calc_ledger} if calc_ledger is not None else {}),
         }
 
 
