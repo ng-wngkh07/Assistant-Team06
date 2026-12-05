@@ -1294,9 +1294,15 @@ class StudyMaterialManager:
         # 2. Generate Flashcards (skip when combined easy call already satisfied flashcard_count)
         valid_flashcards = _collect_valid_flashcards(flashcard_raw_items)
         if flashcard_count > 0 and len(valid_flashcards) < flashcard_count and active_client is not None:
+            planned_batches = (flashcard_count + 4) // 5
+            allow_partial_refill = is_mlx and flashcard_count > 1 and len(admitted_passages) > 1
+            last_batch_added_cards = False
+            is_partial_refill = False
             try:
-                max_batches = 1 if flashcard_count <= 5 else (flashcard_count + 4) // 5
-                for _ in range(max_batches):
+                for batch_index in range(planned_batches + int(allow_partial_refill)):
+                    is_partial_refill = batch_index == planned_batches
+                    if is_partial_refill and not last_batch_added_cards:
+                        break
                     remaining = flashcard_count - len(valid_flashcards)
                     if remaining <= 0:
                         break
@@ -1338,11 +1344,15 @@ class StudyMaterialManager:
                     if not flash_json['flashcards']:
                         break
                     flashcard_raw_items.extend(flash_json['flashcards'])
+                    previous_count = len(valid_flashcards)
                     valid_flashcards = _collect_valid_flashcards(flashcard_raw_items)
+                    last_batch_added_cards = len(valid_flashcards) > previous_count
             except (GPUBusyError, DialogueBusyError):
                 raise
             except (subprocess.TimeoutExpired, TimeoutError) as e:
-                raise StudyMaterialError(f"Mô hình phản hồi quá thời gian quy định khi tạo flashcards: {e}")
+                if not is_partial_refill:
+                    raise StudyMaterialError(f"Mô hình phản hồi quá thời gian quy định khi tạo flashcards: {e}") from e
+                logger.warning("Flashcard refill timed out after verifying %d/%d cards", len(valid_flashcards), flashcard_count)
             except (RuntimeError, FileNotFoundError) as e:
                 raise StudyMaterialError(f"Mô hình AI chưa sẵn sàng hoặc thiếu tệp trọng số cục bộ: {e}")
             except Exception as e:
@@ -1501,9 +1511,13 @@ class StudyMaterialManager:
                 prioritized_indexed = uncovered_indexed + covered_indexed if uncovered_indexed else list(indexed_admitted)
                 refill_pairs = list(prioritized_indexed)
                 refill_prompt = ''
+                refill_target = refill_missing
                 while refill_pairs:
+                    # One reserve candidate can cover a review rejection without a new generation round.
+                    reserve = difficulty == "easy" and refill_missing < 3 and len(refill_pairs) > refill_missing
+                    refill_target = refill_missing + int(reserve)
                     cand_passages = [p for _idx, p in refill_pairs]
-                    cand_prompt = build_quiz_prompt(cand_passages, count=refill_missing, difficulty=difficulty)
+                    cand_prompt = build_quiz_prompt(cand_passages, count=refill_target, difficulty=difficulty)
                     non_empty_ex = [x for x in excluded_after_review if x]
                     if non_empty_ex:
                         label_ex = 'Không lặp lại các câu/cụm đã chọn: ' if difficulty == 'easy' else 'Không lặp lại câu hỏi/trích đoạn đã dùng: '
@@ -1521,8 +1535,8 @@ class StudyMaterialManager:
                     try:
                         refill_id_map = {f"Q{pos}": f"Q{orig_idx}" for pos, (orig_idx, _p) in enumerate(refill_pairs, 1)}
                         refill_ids = list(refill_id_map)
-                        refill_schema = quiz_response_schema(difficulty, refill_ids, max_items=refill_missing)
-                        refill_max_tokens = min(1500, max(550, refill_missing * 380))
+                        refill_schema = quiz_response_schema(difficulty, refill_ids, max_items=refill_target)
+                        refill_max_tokens = min(1500, max(550, refill_target * 380))
                         with acquire_inference(dialogue_gate), gpu_coordinator.acquire_for_inference():
                             refill_raw = active_client.chat_complete(
                                 messages=[{'role': 'user', 'content': refill_prompt}],
@@ -1547,7 +1561,7 @@ class StudyMaterialManager:
                                     seen_quiz_questions.add(norm_rq['question'])
                                     extra_valid.append(norm_rq)
                                 if extra_valid:
-                                    _run_review_pass(extra_valid, batch_step)
+                                    _run_review_pass(extra_valid, 1 if refill_target > refill_missing else batch_step)
                     except (GPUBusyError, DialogueBusyError):
                         raise
                     except Exception as exc:

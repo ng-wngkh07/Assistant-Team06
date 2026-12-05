@@ -2,7 +2,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 import contextvars
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import json
 import logging
@@ -43,7 +43,8 @@ from app.response_projection import (
 from app.topic_summarizer import TopicSummarizer
 from app.gpu_lock import gpu_coordinator, GPUBusyError
 from app.document_lookup import DocumentLookup
-from app.dialogue import account_dialogue_gate, acquire_inference, dialogue_gate, DialogueBusyError, BUSY_TEXT
+from app.dialogue import account_dialogue_gate, acquire_inference, dialogue_gate, dialogue_intent, DialogueBusyError, BUSY_TEXT
+from app.qa_calc import classify_calc_query, resolve_enabled_calc_topics
 from app import timetable_store, timetable_vision, timetable_ics
 from app.practice import IdleBankSeeder, PracticeGenerationError, PracticeService, PracticeSessionNotFound
 from app.learning import LearningService
@@ -392,8 +393,15 @@ class IndexRequest(BaseModel):
 
 async def locked_history_mutation(method, *args):
     def mutate():
-        with account_dialogue_gate(dialogue_gate).acquire():
-            return method(*args)
+        method_name = getattr(method, "__name__", None)
+        session_id_arg = args[0] if method_name == "delete_session" and args and isinstance(args[0], str) else None
+        with _session_turn_guard(session_id_arg):
+            with account_dialogue_gate(dialogue_gate).acquire():
+                if private_dir() is None and method_name == "clear":
+                    with _ACTIVE_CHAT_SESSIONS_GUARD:
+                        if any(scope_key is None for scope_key, _ in _ACTIVE_CHAT_SESSIONS):
+                            raise DialogueBusyError(BUSY_TEXT)
+                return method(*args)
     try:
         return await run_in_threadpool(mutate)
     except DialogueBusyError as exc:
@@ -1143,33 +1151,96 @@ async def trigger_indexing(req: IndexRequest):
         logger.exception("Error during indexing")
         raise HTTPException(status_code=500, detail=sanitize_error_detail(runtime_failure_message(e)))
 
-@app.post("/api/chat")
-async def chat_sync(req: ChatRequest):
-    _note_foreground_gpu_activity()
+_ACTIVE_CHAT_SESSIONS_GUARD = threading.Lock()
+_ACTIVE_CHAT_SESSIONS: Dict[tuple[Optional[str], str], tuple[int, int]] = {}
+
+
+@contextmanager
+def _session_turn_guard(target_session_id: Optional[str]):
+    """Enforce non-blocking single-inflight turn ownership per existing session across CPU and GPU paths."""
+    if not target_session_id:
+        yield
+        return
+    scoped = private_dir()
+    key = (str(scoped) if scoped is not None else None, target_session_id)
+    tid = threading.get_ident()
+    with _ACTIVE_CHAT_SESSIONS_GUARD:
+        owner = _ACTIVE_CHAT_SESSIONS.get(key)
+        if owner is not None and owner[0] != tid:
+            raise DialogueBusyError(BUSY_TEXT)
+        depth = owner[1] + 1 if owner is not None else 1
+        _ACTIVE_CHAT_SESSIONS[key] = (tid, depth)
     try:
-        return await run_in_threadpool(_chat_sync_locked, req)
-    except DialogueBusyError as exc:
-        raise HTTPException(status_code=409, detail=sanitize_error_detail(str(exc)), headers={"Retry-After": "2"})
+        yield
+    finally:
+        with _ACTIVE_CHAT_SESSIONS_GUARD:
+            cur = _ACTIVE_CHAT_SESSIONS.get(key)
+            if cur is not None and cur[0] == tid:
+                if cur[1] <= 1:
+                    _ACTIVE_CHAT_SESSIONS.pop(key, None)
+                else:
+                    _ACTIVE_CHAT_SESSIONS[key] = (tid, cur[1] - 1)
 
 
-def _chat_sync_locked(req):
-    with acquire_inference(dialogue_gate):
-        return _chat_sync(req)
+@contextmanager
+def _cpu_calc_account_guard():
+    """Retain per-account single-inflight exclusion for authenticated CPU-only fast-path turns."""
+    if private_dir() is not None:
+        with account_dialogue_gate(dialogue_gate).acquire():
+            yield
+        return
+    yield
 
 
-def _chat_sync(req):
-    source_page, source_document_id = requested_source_scope(req)
-    if not req.query.strip():
-        raise HTTPException(status_code=400, detail="Câu hỏi không được để trống")
+def _agent_is_unpatched() -> bool:
+    return (
+        isinstance(agent, PsychologyAgent)
+        and type(agent).process_query_sync is PsychologyAgent.process_query_sync
+        and type(agent).process_query_stream is PsychologyAgent.process_query_stream
+        and "process_query_sync" not in getattr(agent, "__dict__", {})
+        and "process_query_stream" not in getattr(agent, "__dict__", {})
+        and hasattr(agent, "try_cpu_calc_stream")
+    )
 
-    # 1. Resolve session and context
+
+def _is_calc_fast_path_candidate(req: ChatRequest, effective_history: Optional[List[Dict[str, Any]]]) -> bool:
+    if not _agent_is_unpatched():
+        return False
+    topics = resolve_enabled_calc_topics(getattr(agent, "calc_topics", None))
+    if classify_calc_query(req.query, enabled_topics=topics) is not None:
+        return True
+    if not req.isolate_context and effective_history:
+        short_reply, resolved_q = dialogue_intent(req.query, effective_history)
+        if not short_reply and resolved_q and classify_calc_query(resolved_q, enabled_topics=topics) is not None:
+            return True
+    return False
+
+
+def _build_replay_payload(existing_turn: Dict[str, Any], *, as_sse: bool = False) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "answer": existing_turn["answer"],
+        "citations": existing_turn["citations"],
+        "answer_mode": existing_turn["answer_mode"],
+        "search_scope": existing_turn["search_scope"],
+        "model": existing_turn["model"],
+        "session_id": existing_turn["session_id"],
+        "turn_id": existing_turn["id"],
+        "history_id": existing_turn.get("legacy_id", existing_turn["id"]),
+        "turn_index": existing_turn["turn_index"],
+        "session_title": existing_turn.get("session_title", ""),
+        "cached_replay": True,
+    }
+    if as_sse:
+        payload["type"] = "done"
+    return project_chat_payload(payload)
+
+
+def _resolve_chat_session(req: ChatRequest, source_document_id: Optional[int]):
     target_session_id = req.session_id
-    sess = None
     if target_session_id:
         sess = history_store.get_session(target_session_id)
         if not sess:
             raise HTTPException(status_code=404, detail="Không tìm thấy phiên trò chuyện")
-        # Store-authoritative durable server context bounded to last 8 turns with bounded original-turn recall
         effective_history = [] if req.isolate_context else history_store.get_session_context(
             target_session_id,
             max_turns=8,
@@ -1177,71 +1248,48 @@ def _chat_sync(req):
             document_id=source_document_id,
             material_id=req.material_id,
         )
-        create_on_completion = False
-    else:
-        # Legacy client fallback or new chat without session ID
-        effective_history = [] if req.isolate_context else (req.chat_history or [])
-        create_on_completion = bool(req.save_history)
+        return target_session_id, sess, effective_history, False
+    effective_history = [] if req.isolate_context else (req.chat_history or [])
+    return None, None, effective_history, bool(req.save_history)
 
-    # 2. Idempotency replay check
-    if req.request_id:
-        existing_turn = history_store.get_turn_by_request_id(req.request_id)
-        if existing_turn:
-            if target_session_id and existing_turn["session_id"] != target_session_id:
-                raise HTTPException(status_code=409, detail="request_id thuộc một phiên trò chuyện khác")
-            if existing_turn["question"] != req.query.strip():
-                raise HTTPException(status_code=409, detail="request_id đã tồn tại cho một câu hỏi khác")
-            prior_scope = existing_turn.get("search_scope") or {}
-            if req.material_id and prior_scope.get("material_id") != req.material_id:
-                raise HTTPException(status_code=409, detail="request_id đã thuộc một tài liệu khác")
-            if source_document_id and prior_scope.get("document_id") != source_document_id:
-                raise HTTPException(status_code=409, detail="request_id đã thuộc một tài liệu khác")
-            return project_chat_payload({
-                "answer": existing_turn["answer"],
-                "citations": existing_turn["citations"],
-                "answer_mode": existing_turn["answer_mode"],
-                "search_scope": existing_turn["search_scope"],
-                "model": existing_turn["model"],
-                "session_id": existing_turn["session_id"],
-                "turn_id": existing_turn["id"],
-                "history_id": existing_turn.get("legacy_id", existing_turn["id"]),
-                "turn_index": existing_turn["turn_index"],
-                "session_title": existing_turn.get("session_title", ""),
-                "cached_replay": True,
-            })
 
-    # 3. Check GPU coordinator before creating ANY rows
-    allowed, busy_msg = gpu_coordinator.check_inference_allowed()
-    if not allowed:
-        raise HTTPException(status_code=503, detail=sanitize_error_detail(busy_msg))
+def _find_validated_replay_turn(
+    req: ChatRequest,
+    *,
+    target_session_id: Optional[str],
+    source_document_id: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    if not req.request_id:
+        return None
+    existing_turn = history_store.get_turn_by_request_id(req.request_id)
+    if not existing_turn:
+        return None
+    if target_session_id and existing_turn["session_id"] != target_session_id:
+        raise HTTPException(status_code=409, detail="request_id thuộc một phiên trò chuyện khác")
+    if existing_turn["question"] != req.query.strip():
+        raise HTTPException(status_code=409, detail="request_id đã tồn tại cho một câu hỏi khác")
+    prior_scope = existing_turn.get("search_scope") or {}
+    if req.material_id and prior_scope.get("material_id") != req.material_id:
+        raise HTTPException(status_code=409, detail="request_id đã thuộc một tài liệu khác")
+    if source_document_id and prior_scope.get("document_id") != source_document_id:
+        raise HTTPException(status_code=409, detail="request_id đã thuộc một tài liệu khác")
+    return existing_turn
 
-    try:
-        with gpu_coordinator.acquire_for_inference():
-            res = agent.process_query_sync(
-                query=req.query,
-                chat_history=effective_history,
-                model=DEFAULT_CHAT_MODEL,
-                embed_model=DEFAULT_EMBED_MODEL,
-                top_k=DEFAULT_TOP_K,
-                temperature=req.temperature if req.temperature is not None else 0.2,
-                answer_mode=req.answer_mode,
-                source_document_id=source_document_id,
-                attachment_filename=req.attachment_filename,
-                isolate_context=bool(req.isolate_context),
-                processing_level=req.processing_level,
-                material_id=req.material_id,
-                **({'source_page':source_page} if source_page else {})
-            )
-    except GPUBusyError as e:
-        raise HTTPException(status_code=503, detail=sanitize_error_detail(str(e)))
 
+def _finalize_sync_chat_response(
+    req: ChatRequest,
+    res: Dict[str, Any],
+    *,
+    target_session_id: Optional[str],
+    sess: Optional[Dict[str, Any]],
+    create_on_completion: bool,
+) -> Dict[str, Any]:
     answer = res.get("answer", "")
     is_truncated = res.get("is_truncated", False)
     if req.session_id and sess:
         omitted = max(0, len(sess.get("turns", [])) - 8)
         res.setdefault("context", {})["store_history_turns_omitted"] = omitted
 
-    # Do not save truncated or failed turns
     if (
         answer
         and req.save_history
@@ -1283,78 +1331,145 @@ def _chat_sync(req):
     return project_chat_payload(res)
 
 
+@app.post("/api/chat")
+async def chat_sync(req: ChatRequest):
+    try:
+        return await run_in_threadpool(_chat_sync_locked, req)
+    except DialogueBusyError as exc:
+        raise HTTPException(status_code=409, detail=sanitize_error_detail(str(exc)), headers={"Retry-After": "2"})
+
+
+def _chat_sync_locked(req):
+    source_page, source_document_id = requested_source_scope(req)
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="Câu hỏi không được để trống")
+
+    target_session_id, sess, effective_history, create_on_completion = _resolve_chat_session(
+        req, source_document_id
+    )
+
+    existing_turn = _find_validated_replay_turn(
+        req, target_session_id=target_session_id, source_document_id=source_document_id
+    )
+    if existing_turn is not None:
+        return _build_replay_payload(existing_turn)
+
+    with _session_turn_guard(target_session_id):
+        if _is_calc_fast_path_candidate(req, effective_history):
+            with _cpu_calc_account_guard():
+                replay_now = _find_validated_replay_turn(
+                    req, target_session_id=target_session_id, source_document_id=source_document_id
+                )
+                if replay_now is not None:
+                    return _build_replay_payload(replay_now)
+                _, cpu_sess, cpu_history, _ = _resolve_chat_session(req, source_document_id)
+                cpu_events = agent.try_cpu_calc_stream(
+                    query=req.query,
+                    chat_history=cpu_history,
+                    embed_model=DEFAULT_EMBED_MODEL,
+                    top_k=DEFAULT_TOP_K,
+                    answer_mode=req.answer_mode,
+                    source_document_id=source_document_id,
+                    attachment_filename=req.attachment_filename,
+                    isolate_context=bool(req.isolate_context),
+                    processing_level=req.processing_level,
+                    material_id=req.material_id,
+                    **({'source_page': source_page} if source_page else {}),
+                )
+                if cpu_events is not None:
+                    res = agent.aggregate_stream_events(
+                        cpu_events,
+                        source_page=source_page,
+                        source_document_id=source_document_id,
+                        attachment_filename=req.attachment_filename,
+                        answer_mode=req.answer_mode,
+                        processing_level=req.processing_level,
+                        material_id=req.material_id,
+                    )
+                    return _finalize_sync_chat_response(
+                        req,
+                        res,
+                        target_session_id=target_session_id,
+                        sess=cpu_sess,
+                        create_on_completion=create_on_completion,
+                    )
+
+        _note_foreground_gpu_activity()
+        with acquire_inference(dialogue_gate):
+            return _chat_sync(req)
+
+
+def _chat_sync(req):
+    source_page, source_document_id = requested_source_scope(req)
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="Câu hỏi không được để trống")
+
+    # 1. Resolve session and context
+    target_session_id, sess, effective_history, create_on_completion = _resolve_chat_session(
+        req, source_document_id
+    )
+
+    # 2. Idempotency replay check
+    existing_turn = _find_validated_replay_turn(
+        req, target_session_id=target_session_id, source_document_id=source_document_id
+    )
+    if existing_turn is not None:
+        return _build_replay_payload(existing_turn)
+
+    # 3. Check GPU coordinator before creating ANY rows
+    allowed, busy_msg = gpu_coordinator.check_inference_allowed()
+    if not allowed:
+        raise HTTPException(status_code=503, detail=sanitize_error_detail(busy_msg))
+
+    try:
+        with gpu_coordinator.acquire_for_inference():
+            res = agent.process_query_sync(
+                query=req.query,
+                chat_history=effective_history,
+                model=DEFAULT_CHAT_MODEL,
+                embed_model=DEFAULT_EMBED_MODEL,
+                top_k=DEFAULT_TOP_K,
+                temperature=req.temperature if req.temperature is not None else 0.2,
+                answer_mode=req.answer_mode,
+                source_document_id=source_document_id,
+                attachment_filename=req.attachment_filename,
+                isolate_context=bool(req.isolate_context),
+                processing_level=req.processing_level,
+                material_id=req.material_id,
+                **({'source_page':source_page} if source_page else {})
+            )
+    except GPUBusyError as e:
+        raise HTTPException(status_code=503, detail=sanitize_error_detail(str(e)))
+
+    return _finalize_sync_chat_response(
+        req,
+        res,
+        target_session_id=target_session_id,
+        sess=sess,
+        create_on_completion=create_on_completion,
+    )
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(req: ChatRequest):
-    _note_foreground_gpu_activity()
     source_page, source_document_id = await run_in_threadpool(requested_source_scope, req)
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Câu hỏi không được để trống")
 
     # 1. Resolve session and context
-    target_session_id = req.session_id
-    if target_session_id:
-        sess = history_store.get_session(target_session_id)
-        if not sess:
-            raise HTTPException(status_code=404, detail="Không tìm thấy phiên trò chuyện")
-        effective_history = [] if req.isolate_context else history_store.get_session_context(
-            target_session_id,
-            max_turns=8,
-            query=req.query,
-            document_id=source_document_id,
-            material_id=req.material_id,
-        )
-        create_on_completion = False
-    else:
-        effective_history = [] if req.isolate_context else (req.chat_history or [])
-        create_on_completion = bool(req.save_history)
+    target_session_id, sess, effective_history, create_on_completion = _resolve_chat_session(
+        req, source_document_id
+    )
 
     # 2. Idempotency replay check
-    if req.request_id:
-        existing_turn = history_store.get_turn_by_request_id(req.request_id)
-        if existing_turn:
-            if target_session_id and existing_turn["session_id"] != target_session_id:
-                raise HTTPException(status_code=409, detail="request_id thuộc một phiên trò chuyện khác")
-            if existing_turn["question"] != req.query.strip():
-                raise HTTPException(status_code=409, detail="request_id đã tồn tại cho một câu hỏi khác")
-            prior_scope = existing_turn.get("search_scope") or {}
-            if req.material_id and prior_scope.get("material_id") != req.material_id:
-                raise HTTPException(status_code=409, detail="request_id đã thuộc một tài liệu khác")
-            if source_document_id and prior_scope.get("document_id") != source_document_id:
-                raise HTTPException(status_code=409, detail="request_id đã thuộc một tài liệu khác")
-            def replay_generator():
-                event = project_chat_payload({
-                    "type": "done",
-                    "answer": existing_turn["answer"],
-                    "citations": existing_turn["citations"],
-                    "answer_mode": existing_turn["answer_mode"],
-                    "search_scope": existing_turn["search_scope"],
-                    "model": existing_turn["model"],
-                    "session_id": existing_turn["session_id"],
-                    "turn_id": existing_turn["id"],
-                    "history_id": existing_turn.get("legacy_id", existing_turn["id"]),
-                    "turn_index": existing_turn["turn_index"],
-                    "session_title": existing_turn.get("session_title", ""),
-                    "cached_replay": True,
-                })
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            return StreamingResponse(
-                replay_generator(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no"
-                }
-            )
-
-    # 3. Check GPU coordinator before creating ANY rows
-    allowed, busy_msg = gpu_coordinator.check_inference_allowed()
-    if not allowed:
-        def busy_generator():
-            err_event = {"type": "error", "content": busy_msg, "gpu_busy": True}
-            yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
+    existing_turn = _find_validated_replay_turn(
+        req, target_session_id=target_session_id, source_document_id=source_document_id
+    )
+    if existing_turn is not None:
+        def replay_generator():
+            yield f"data: {json.dumps(_build_replay_payload(existing_turn, as_sse=True), ensure_ascii=False)}\n\n"
         return StreamingResponse(
-            busy_generator(),
+            replay_generator(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1362,6 +1477,26 @@ async def chat_stream(req: ChatRequest):
                 "X-Accel-Buffering": "no"
             }
         )
+
+    is_calc_candidate = _is_calc_fast_path_candidate(req, effective_history)
+
+    # 3. Check GPU coordinator upfront unless request is eligible for CPU-only calc fast path
+    if not is_calc_candidate:
+        _note_foreground_gpu_activity()
+        allowed, busy_msg = gpu_coordinator.check_inference_allowed()
+        if not allowed:
+            def busy_generator():
+                err_event = {"type": "error", "content": busy_msg, "gpu_busy": True}
+                yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
+            return StreamingResponse(
+                busy_generator(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no"
+                }
+            )
 
     async def event_generator():
         loop = asyncio.get_running_loop()
@@ -1383,111 +1518,168 @@ async def chat_stream(req: ChatRequest):
             search_scope = {}
             failed = False
             turn_committed = False
-            try:
-                with acquire_inference(dialogue_gate), gpu_coordinator.acquire_for_inference():
-                    # Reload context only after exclusive admission; prior turn is committed.
-                    if req.isolate_context:
-                        effective_history = []
-                    elif target_session_id:
-                        session_now = history_store.get_session(target_session_id)
-                        if not session_now:
-                            _push(f"data: {json.dumps({'type': 'error', 'content': 'Phiên đã bị xóa; câu hỏi chưa được xử lý.'}, ensure_ascii=False)}\n\n")
-                            return
-                        effective_history = history_store.get_session_context(
-                            target_session_id,
-                            max_turns=8,
-                            query=req.query,
-                            document_id=source_document_id,
-                            material_id=req.material_id,
-                        )
-                        omitted = max(0, len(session_now.get("turns", [])) - 8)
-                        if omitted:
-                            _push(f"data: {json.dumps({'type': 'context', 'history_turns_omitted': omitted, 'scope': 'stored_history_window'}, ensure_ascii=False)}\n\n")
-                    else:
-                        effective_history = req.chat_history or []
-                    if req.request_id:
-                        prior = history_store.get_turn_by_request_id(req.request_id)
-                        if prior:
-                            if prior["question"] != req.query.strip() or (target_session_id and prior["session_id"] != target_session_id):
-                                _push(f"data: {json.dumps({'type': 'error', 'content': 'request_id đã thuộc câu hỏi hoặc phiên khác', 'code': 'request_conflict'})}\n\n")
-                                return
-                            prior_scope = prior.get("search_scope") or {}
-                            if req.material_id and prior_scope.get("material_id") != req.material_id:
-                                _push(f"data: {json.dumps({'type': 'error', 'content': 'request_id đã thuộc tài liệu khác', 'code': 'request_conflict'})}\n\n")
-                                return
-                            if source_document_id and prior_scope.get("document_id") != source_document_id:
-                                _push(f"data: {json.dumps({'type': 'error', 'content': 'request_id đã thuộc tài liệu khác', 'code': 'request_conflict'})}\n\n")
-                                return
-                            _push(f"data: {json.dumps(project_chat_payload({'type': 'done', 'answer': prior['answer'], 'citations': prior['citations'], 'answer_mode': prior['answer_mode'], 'search_scope': prior['search_scope'], 'session_id': prior['session_id'], 'turn_id': prior['id'], 'cached_replay': True}), ensure_ascii=False)}\n\n")
-                            return
-                    for event in agent.process_query_stream(
+
+            def _load_locked_context(*, emit_omitted: bool) -> Optional[tuple[List[Dict[str, Any]], int]]:
+                if req.isolate_context:
+                    loaded_history = []
+                    omitted_count = 0
+                elif target_session_id:
+                    session_now = history_store.get_session(target_session_id)
+                    if not session_now:
+                        _push(f"data: {json.dumps({'type': 'error', 'content': 'Phiên đã bị xóa; câu hỏi chưa được xử lý.'}, ensure_ascii=False)}\n\n")
+                        return None
+                    loaded_history = history_store.get_session_context(
+                        target_session_id,
+                        max_turns=8,
                         query=req.query,
-                        chat_history=effective_history,
-                        model=DEFAULT_CHAT_MODEL,
-                        embed_model=DEFAULT_EMBED_MODEL,
-                        top_k=DEFAULT_TOP_K,
-                        temperature=req.temperature if req.temperature is not None else 0.2,
-                        answer_mode=req.answer_mode,
-                        source_document_id=source_document_id,
-                        attachment_filename=req.attachment_filename,
-                        isolate_context=bool(req.isolate_context),
-                        processing_level=req.processing_level,
+                        document_id=source_document_id,
                         material_id=req.material_id,
-                        **({'source_page':source_page} if source_page else {})
+                    )
+                    omitted_count = max(0, len(session_now.get("turns", [])) - 8)
+                    if omitted_count and emit_omitted:
+                        _push(f"data: {json.dumps({'type': 'context', 'history_turns_omitted': omitted_count, 'scope': 'stored_history_window'}, ensure_ascii=False)}\n\n")
+                else:
+                    loaded_history = req.chat_history or []
+                    omitted_count = 0
+
+                if req.request_id:
+                    prior = history_store.get_turn_by_request_id(req.request_id)
+                    if prior:
+                        if prior["question"] != req.query.strip() or (target_session_id and prior["session_id"] != target_session_id):
+                            _push(f"data: {json.dumps({'type': 'error', 'content': 'request_id đã thuộc câu hỏi hoặc phiên khác', 'code': 'request_conflict'})}\n\n")
+                            return None
+                        prior_scope = prior.get("search_scope") or {}
+                        if req.material_id and prior_scope.get("material_id") != req.material_id:
+                            _push(f"data: {json.dumps({'type': 'error', 'content': 'request_id đã thuộc tài liệu khác', 'code': 'request_conflict'})}\n\n")
+                            return None
+                        if source_document_id and prior_scope.get("document_id") != source_document_id:
+                            _push(f"data: {json.dumps({'type': 'error', 'content': 'request_id đã thuộc tài liệu khác', 'code': 'request_conflict'})}\n\n")
+                            return None
+                        _push(f"data: {json.dumps(project_chat_payload({'type': 'done', 'answer': prior['answer'], 'citations': prior['citations'], 'answer_mode': prior['answer_mode'], 'search_scope': prior['search_scope'], 'session_id': prior['session_id'], 'turn_id': prior['id'], 'cached_replay': True}), ensure_ascii=False)}\n\n")
+                        return None
+                return loaded_history, omitted_count
+
+            def _handle_stream_event(event: Dict[str, Any]) -> None:
+                nonlocal target_session_id, answer_parts, citations, search_scope, failed, turn_committed
+                if event.get("type") in ("token", "crisis"):
+                    answer_parts.append(event.get("content", ""))
+                elif event.get("type") == "citations":
+                    citations = project_public_response(event.get("citations", []))
+                elif event.get("type") == "error":
+                    failed = True
+                    if event.get("clear_citations"):
+                        citations = []
+                elif event.get("type") == "done":
+                    search_scope = project_public_response(event.get("search_scope", search_scope))
+                    event.setdefault("answer_mode", req.answer_mode)
+                    event.setdefault("processing_level", req.processing_level)
+                    if event.get("replace_answer") is not None:
+                        answer_parts = [event["replace_answer"]]
+                    elif not answer_parts and isinstance(event.get("answer"), str):
+                        answer_parts = [event["answer"]]
+                    if isinstance(event.get("citations"), list):
+                        citations = project_public_response(event.get("citations", []))
+
+                    is_truncated = event.get("is_truncated", False)
+                    if (
+                        req.save_history
+                        and answer_parts
+                        and not failed
+                        and not is_truncated
+                        and not turn_committed
+                        and event.get("response_kind") not in {"generation_failed", "technical_error"}
                     ):
-                        if cancel_event.is_set():
-                            break
-                        if event.get("type") in ("token", "crisis"):
-                            answer_parts.append(event.get("content", ""))
-                        elif event.get("type") == "citations":
-                            citations = project_public_response(event.get("citations", []))
-                        elif event.get("type") == "error":
-                            failed = True
-                        elif event.get("type") == "done":
-                            search_scope = project_public_response(event.get("search_scope", search_scope))
-                            event.setdefault("answer_mode", req.answer_mode)
-                            event.setdefault("processing_level", req.processing_level)
-                            # Fallback citations if not sent earlier
-                            if not citations and event.get("citations"):
-                                citations = project_public_response(event.get("citations", []))
+                        turn_committed = True
+                        if create_on_completion and not target_session_id:
+                            new_sess = history_store.create_session()
+                            target_session_id = new_sess["id"]
 
-                            is_truncated = event.get("is_truncated", False)
-                            # Single completion commit guard: skip truncated, error, failed
-                            if (
-                                req.save_history
-                                and answer_parts
-                                and not failed
-                                and not is_truncated
-                                and not turn_committed
-                                and event.get("response_kind") not in {"generation_failed", "technical_error"}
-                            ):
-                                turn_committed = True
-                                if create_on_completion and not target_session_id:
-                                    new_sess = history_store.create_session()
-                                    target_session_id = new_sess["id"]
+                        turn_info = history_store.add_turn(
+                            session_id=target_session_id,
+                            question=req.query,
+                            answer="".join(answer_parts),
+                            citations=project_public_response(citations),
+                            model=DEFAULT_CHAT_MODEL,
+                            request_id=req.request_id,
+                            answer_mode=req.answer_mode,
+                            search_scope=project_public_response(search_scope),
+                        )
+                        event["history_id"] = turn_info.get("legacy_id", turn_info["id"])
+                        event["turn_id"] = turn_info["id"]
+                        event["session_id"] = target_session_id
+                        event["turn_index"] = turn_info["turn_index"]
+                        event["session_title"] = turn_info.get("session_title")
 
-                                turn_info = history_store.add_turn(
-                                    session_id=target_session_id,
-                                    question=req.query,
-                                    answer="".join(answer_parts),
-                                    citations=project_public_response(citations),
-                                    model=DEFAULT_CHAT_MODEL,
-                                    request_id=req.request_id,
-                                    answer_mode=req.answer_mode,
-                                    search_scope=project_public_response(search_scope),
-                                )
-                                event["history_id"] = turn_info.get("legacy_id", turn_info["id"])
-                                event["turn_id"] = turn_info["id"]
-                                event["session_id"] = target_session_id
-                                event["turn_index"] = turn_info["turn_index"]
-                                event["session_title"] = turn_info.get("session_title")
+                    if target_session_id:
+                        cur_s = history_store.get_session(target_session_id)
+                        if cur_s and cur_s.get("turns"):
+                            event["recent_question"] = cur_s["turns"][-1]["question"]
+                            event["recent_source"] = cur_s["turns"][-1]["citations"][0] if cur_s["turns"][-1].get("citations") else None
+                _push(f"data: {json.dumps(project_chat_payload(event), ensure_ascii=False)}\n\n")
 
-                            if target_session_id:
-                                cur_s = history_store.get_session(target_session_id)
-                                if cur_s and cur_s.get("turns"):
-                                    event["recent_question"] = cur_s["turns"][-1]["question"]
-                                    event["recent_source"] = cur_s["turns"][-1]["citations"][0] if cur_s["turns"][-1].get("citations") else None
-                        _push(f"data: {json.dumps(project_chat_payload(event), ensure_ascii=False)}\n\n")
+            try:
+                if cancel_event.is_set():
+                    return
+                with _session_turn_guard(target_session_id):
+                    if is_calc_candidate and not cancel_event.is_set():
+                        with _cpu_calc_account_guard():
+                            loaded = _load_locked_context(emit_omitted=False)
+                            if loaded is None:
+                                return
+                            cpu_history, cpu_omitted = loaded
+                            cpu_events = agent.try_cpu_calc_stream(
+                                query=req.query,
+                                chat_history=cpu_history,
+                                embed_model=DEFAULT_EMBED_MODEL,
+                                top_k=DEFAULT_TOP_K,
+                                answer_mode=req.answer_mode,
+                                source_document_id=source_document_id,
+                                attachment_filename=req.attachment_filename,
+                                isolate_context=bool(req.isolate_context),
+                                processing_level=req.processing_level,
+                                material_id=req.material_id,
+                                **({'source_page': source_page} if source_page else {}),
+                            )
+                            if cpu_events is not None:
+                                if cpu_omitted:
+                                    _push(f"data: {json.dumps({'type': 'context', 'history_turns_omitted': cpu_omitted, 'scope': 'stored_history_window'}, ensure_ascii=False)}\n\n")
+                                for ev in cpu_events:
+                                    if cancel_event.is_set():
+                                        break
+                                    _handle_stream_event(ev)
+                                return
+
+                    if cancel_event.is_set():
+                        return
+                    _note_foreground_gpu_activity()
+                    allowed_gpu, busy_gpu_msg = gpu_coordinator.check_inference_allowed()
+                    if not allowed_gpu:
+                        _push(f"data: {json.dumps({'type': 'error', 'content': busy_gpu_msg, 'gpu_busy': True}, ensure_ascii=False)}\n\n")
+                        return
+
+                    with acquire_inference(dialogue_gate), gpu_coordinator.acquire_for_inference():
+                        loaded = _load_locked_context(emit_omitted=True)
+                        if loaded is None:
+                            return
+                        effective_history_locked, _ = loaded
+                        for event in agent.process_query_stream(
+                            query=req.query,
+                            chat_history=effective_history_locked,
+                            model=DEFAULT_CHAT_MODEL,
+                            embed_model=DEFAULT_EMBED_MODEL,
+                            top_k=DEFAULT_TOP_K,
+                            temperature=req.temperature if req.temperature is not None else 0.2,
+                            answer_mode=req.answer_mode,
+                            source_document_id=source_document_id,
+                            attachment_filename=req.attachment_filename,
+                            isolate_context=bool(req.isolate_context),
+                            processing_level=req.processing_level,
+                            material_id=req.material_id,
+                            **({'source_page': source_page} if source_page else {})
+                        ):
+                            if cancel_event.is_set():
+                                break
+                            _handle_stream_event(event)
             except DialogueBusyError as e:
                 _push(f"data: {json.dumps({'type': 'error', 'content': sanitize_error_detail(str(e)), 'code': 'dialogue_busy', 'retryable': True}, ensure_ascii=False)}\n\n")
             except GPUBusyError as e:

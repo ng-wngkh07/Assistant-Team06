@@ -604,13 +604,23 @@ class TreeSearcher:
 
         # Initialize underlying hybrid searcher pointing to the source database
         self._searcher = HybridSearcher(self.source_db_path, src_dir=src_dir, data_dir=data_dir)
+        self._searcher._allow_semantic_matrix_cache = True
         self._lock = threading.Lock()
         self._local = threading.local()
-        self.last_topic_routing: Optional[Dict[str, Any]] = None
+        self._searcher._scoped_chunk_ids_getter = lambda: getattr(self._local, "scoped_chunk_ids", None)
+        self._verified_tree_sig: Optional[tuple] = None
         self._canonical_tax_hash = compute_taxonomy_hash()
 
         # Enforce read-only connection factory on hybrid searcher with connection-local scoping
         self._bind_readonly_searcher_connections()
+
+    @property
+    def last_topic_routing(self) -> Optional[Dict[str, Any]]:
+        return getattr(self._local, "last_topic_routing", None)
+
+    @last_topic_routing.setter
+    def last_topic_routing(self, value: Optional[Dict[str, Any]]) -> None:
+        self._local.last_topic_routing = value
 
     def _bind_readonly_searcher_connections(self) -> None:
         """Bind searcher connections to read-only URI mode=ro with connection-local scoping."""
@@ -637,24 +647,49 @@ class TreeSearcher:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _tree_integrity_sig(self, conn: sqlite3.Connection) -> tuple:
+        try:
+            pv = conn.execute("PRAGMA data_version").fetchone()
+            data_ver = int(pv[0]) if pv else 0
+        except sqlite3.Error:
+            data_ver = 0
+        sidecar_fp = get_sqlite_fingerprint(self.db_path)
+        source_fp = get_source_binding_fingerprint(self.source_db_path) if self.is_sidecar else None
+        return (sidecar_fp, data_ver, source_fp, self._canonical_tax_hash)
+
     def _verify_tree_integrity(self, conn: sqlite3.Connection) -> bool:
         """Fast integrity, binding and staleness check without scanning entire corpus."""
         try:
+            sig = self._tree_integrity_sig(conn)
+            with self._lock:
+                if self._verified_tree_sig is not None and self._verified_tree_sig == sig:
+                    return True
+
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             required_tables = {"taxonomy_nodes", "doc_topics", "chunk_topics", "retrieval_tree_nodes", "tree_metadata"}
             if not required_tables.issubset(tables):
+                with self._lock:
+                    self._verified_tree_sig = None
                 return False
 
             meta_rows = dict(conn.execute("SELECT key, value FROM tree_metadata").fetchall())
             if meta_rows.get("is_valid") != "1":
+                with self._lock:
+                    self._verified_tree_sig = None
                 return False
             if meta_rows.get("taxonomy_version") != TAXONOMY_VERSION:
+                with self._lock:
+                    self._verified_tree_sig = None
                 return False
             if meta_rows.get("taxonomy_hash") != self._canonical_tax_hash:
+                with self._lock:
+                    self._verified_tree_sig = None
                 return False
 
             # Validate canonical taxonomy from actual database nodes
             if compute_taxonomy_hash_from_db(conn) != self._canonical_tax_hash:
+                with self._lock:
+                    self._verified_tree_sig = None
                 return False
 
             # Validate source binding if in sidecar mode or if source binding was recorded
@@ -662,20 +697,32 @@ class TreeSearcher:
                 stored_src = meta_rows.get("source_db_path")
                 stored_fp = meta_rows.get("source_db_fingerprint")
                 if not stored_src or not stored_fp:
+                    with self._lock:
+                        self._verified_tree_sig = None
                     return False
                 if unicodedata.normalize("NFC", str(Path(stored_src).resolve())) != unicodedata.normalize("NFC", str(self.source_db_path)):
+                    with self._lock:
+                        self._verified_tree_sig = None
                     return False
 
                 current_fp = get_source_binding_fingerprint(self.source_db_path)
                 try:
                     expected_fp = json.loads(stored_fp)
                     if _normalize_fp(current_fp) != _normalize_fp(expected_fp):
+                        with self._lock:
+                            self._verified_tree_sig = None
                         return False
                 except Exception:
+                    with self._lock:
+                        self._verified_tree_sig = None
                     return False
 
+            with self._lock:
+                self._verified_tree_sig = sig
             return True
         except Exception:
+            with self._lock:
+                self._verified_tree_sig = None
             return False
 
     def search_hybrid(
@@ -694,6 +741,30 @@ class TreeSearcher:
         Preserves existing HybridSearcher result fields, explicit scope authority,
         and observable last_topic_routing state with candidate chunk counts.
         """
+        from app.source_freshness import freshness_request_scope
+        with freshness_request_scope(), self._searcher.query_embedding_scope():
+            return self._search_hybrid_impl(
+                query=query,
+                top_k=top_k,
+                embed_model=embed_model,
+                is_broad=is_broad,
+                max_per_book=max_per_book,
+                document_id=document_id,
+                document_ids=document_ids,
+                enable_topic_routing=enable_topic_routing,
+            )
+
+    def _search_hybrid_impl(
+        self,
+        query: str,
+        top_k: int = DEFAULT_TOP_K,
+        embed_model: Optional[str] = DEFAULT_EMBED_MODEL,
+        is_broad: bool = False,
+        max_per_book: Optional[int] = None,
+        document_id: Optional[int] = None,
+        document_ids: Optional[Collection[int]] = None,
+        enable_topic_routing: bool = True,
+    ) -> List[Dict[str, Any]]:
         query_clean = normalize_vietnamese_text(query)
         if not query_clean:
             return []

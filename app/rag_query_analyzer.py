@@ -66,6 +66,33 @@ def is_broad_query(query: str) -> bool:
     return any(ind in q for ind in broad_indicators)
 
 
+_FOCUSED_DEF_CUES_RE = re.compile(
+    r"\b(?:là\s+gì|định\s+nghĩa|khái\s+niệm|có\s+nghĩa\s+(?:là\s+)?gì|"
+    r"what\s+is|what\s+are|define|definition\s+of|meaning\s+of)\b",
+    re.IGNORECASE,
+)
+_MULTI_PART_OR_EXAMPLE_RE = re.compile(
+    r"\b(?:ví\s+dụ|examples?|từng\s+bước|các\s+bước|step\s+by\s+step|"
+    r"chứng\s+minh|prove|tại\s+sao|vì\s+sao|why|như\s+thế\s+nào|how\s+does|how\s+do|"
+    r"so\s+sánh|phân\s+biệt|compare|contrast|distinguish|ưu\s+nhược|ứng\s+dụng)\b",
+    re.IGNORECASE,
+)
+
+
+def is_focused_definition_query(query: str) -> bool:
+    """Return True for a single focused definition/meaning question without multi-part directives."""
+    if not query or not isinstance(query, str):
+        return False
+    q = query.strip()
+    if not q or ";" in q or q.count("?") >= 2:
+        return False
+    if is_broad_query(q):
+        return False
+    if _MULTI_PART_OR_EXAMPLE_RE.search(q):
+        return False
+    return bool(_FOCUSED_DEF_CUES_RE.search(q))
+
+
 def extract_query_facets(query: str, search_query: str) -> List[str]:
     """Generate multi-aspect search queries for broad synthesis questions."""
     facets = [search_query]
@@ -131,7 +158,10 @@ def answer_mode_instruction(
         c1, c2 = compare_concepts
         return (
             f"Nhiệm vụ so sánh: Đối chiếu và so sánh các điểm tương đồng, khác biệt giữa «{c1}» và «{c2}» "
-            "dựa trên các đoạn tài liệu được cung cấp. Nêu rõ tiêu chí đối chiếu và giới hạn nếu nguồn chỉ hỗ trợ một phần."
+            "dựa trên các đoạn tài liệu được cung cấp. Nêu rõ tiêu chí đối chiếu và giới hạn nếu nguồn chỉ hỗ trợ một phần. "
+            "Giữ nguyên tên gọi thuật ngữ kỹ thuật như trong câu hỏi và tài liệu nguồn; không tự thêm từ đồng nghĩa "
+            "hoặc nhãn dịch trong ngoặc đơn nếu đoạn nguồn không ghi. Giữ trọn phạm vi tổng quát, điều kiện và các cơ chế/"
+            "yếu tố tác động nêu trong nguồn; không thu hẹp khái niệm về một giác quan, ví dụ hay trường hợp đơn lẻ."
         )
     return (
         "Yêu cầu trả lời: Trình bày câu trả lời đầy đủ, trực tiếp bám sát các đoạn tài liệu được cung cấp trong <context>; "
