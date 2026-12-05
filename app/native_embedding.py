@@ -415,6 +415,66 @@ class NativeEmbeddingClient:
                     self._query_cache.popitem(last=False)
         return vector
 
+    def get_embeddings_batch_cached(
+        self,
+        texts: List[str],
+        max_length: int = 512,
+        expected_identity: Optional[str] = None,
+    ) -> List[Optional[List[float]]]:
+        """Resolve multiple query embeddings with one identity check and one batch worker call on misses."""
+        if not texts:
+            return []
+        if not self.available(self.model_dir):
+            raise RuntimeError(f"Mô hình MLX BGE chưa sẵn sàng tại {self.model_dir}")
+        identity = self.get_identity()
+        if expected_identity is not None and identity != expected_identity:
+            return [None for _ in texts]
+
+        resolved_dir = str(self.model_dir.resolve())
+        keys = [
+            (resolved_dir, identity, max_length, hashlib.sha256(t.encode("utf-8")).digest())
+            for t in texts
+        ]
+        out: List[Optional[List[float]]] = [None] * len(texts)
+        miss_positions: dict[tuple, list[int]] = {}
+        miss_texts: List[str] = []
+        miss_keys: List[tuple] = []
+
+        with self._query_cache_lock:
+            for idx, (text, key) in enumerate(zip(texts, keys)):
+                cached = self._query_cache.get(key)
+                if cached is not None:
+                    self._query_cache.move_to_end(key)
+                    out[idx] = list(cached)
+                else:
+                    if key not in miss_positions:
+                        miss_positions[key] = []
+                        miss_texts.append(text)
+                        miss_keys.append(key)
+                    miss_positions[key].append(idx)
+
+        if miss_texts:
+            results = self.get_batch_embeddings(miss_texts, max_length=max_length)
+            batch_identity = getattr(results, "verified_identity", None)
+            if batch_identity is not None:
+                if batch_identity != identity:
+                    raise RuntimeError("Mô hình embedding đã thay đổi trong khi xử lý câu hỏi.")
+            else:
+                if self.get_identity() != identity:
+                    raise RuntimeError("Mô hình embedding đã thay đổi trong khi xử lý câu hỏi.")
+            with self._query_cache_lock:
+                for key, vec in zip(miss_keys, results):
+                    if vec is None:
+                        continue
+                    self._query_cache[key] = tuple(vec)
+                    self._query_cache.move_to_end(key)
+                    while len(self._query_cache) > self._query_cache_limit:
+                        self._query_cache.popitem(last=False)
+                    for pos in miss_positions[key]:
+                        out[pos] = list(vec)
+
+        return out
+
     @classmethod
     def _worker_command(cls) -> List[str]:
         training_python = BASE_DIR / ".train-venv" / "bin" / "python"
@@ -899,4 +959,5 @@ class NativeEmbeddingClient:
 
 _ORIG_NATIVE_GET_IDENTITY = NativeEmbeddingClient.get_identity
 _ORIG_NATIVE_VERIFY_IDENTITY = NativeEmbeddingClient.verify_identity.__func__
+_ORIG_NATIVE_GET_EMBEDDING = NativeEmbeddingClient.get_embedding
 gpu_coordinator.register_resident_evictor(NativeEmbeddingClient.evict_stream_worker, role="mlx_embedding")

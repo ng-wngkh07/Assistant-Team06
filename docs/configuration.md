@@ -62,7 +62,7 @@ The `scripts/dev.py` `.env` loader accepts its explicit `ENV_KEYS` allowlist (`S
 | `STUDY_APPLE_VISION_OCR_BIN` | Optional explicit path to the macOS native `apple_vision_ocr` helper binary for registered-table timetable extraction |
 | `STUDY_EXTRA_REVIEW_DIRS` | Optional `os.pathsep`-separated list of additional local page-review directories merged with `data/runtime/page_review_dirs.json` (relative entries resolve against workspace root) |
 | `STUDY_QA_CALC_AREA` | Enable the source-bound deterministic Q&A area unit-conversion branch (`1` enables; default `0`) |
-| `STUDY_QA_CALC_MEAN` | Enable the source-bound deterministic Q&A sample-mean branch (`1` enables; default `0`) |
+| `STUDY_QA_CALC_MEAN` | Enable the source-bound deterministic Q&A sample-mean branch (`0` disables; default `1`) |
 | `STUDY_QA_CALC_ENTROPY` | Enable the source-bound deterministic Q&A Shannon entropy branch (`1` enables; default `0`) |
 | `STUDY_QA_CALC_TAXI` | Enable the source-bound deterministic Q&A Bayesian cab-problem branch (`0` disables; default `1`) |
 

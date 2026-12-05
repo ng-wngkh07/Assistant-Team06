@@ -880,6 +880,8 @@ document.addEventListener("DOMContentLoaded", () => {
             btnNewChatSidebar.title = "Đang tạo câu trả lời, vui lòng chờ hoàn tất trước khi mở cuộc trò chuyện mới.";
         }
 
+        let provisionalAnswer = "";
+        let provisionalCitations = [];
         let accumulatedAnswer = "";
         let completionReceived = false;
         let streamFailed = false;
@@ -889,6 +891,14 @@ document.addEventListener("DOMContentLoaded", () => {
         let historyWasTrimmed = false;
         let storedHistoryOmitted = 0;
         let passagesWereTrimmed = false;
+
+        function clearUncommittedUi() {
+            provisionalAnswer = "";
+            provisionalCitations = [];
+            accumulatedAnswer = "";
+            finalCitations = [];
+            renderCitations(assistantMsgEl, []);
+        }
 
         try {
             const reqBody = {
@@ -961,16 +971,43 @@ document.addEventListener("DOMContentLoaded", () => {
             let buffer = "";
 
             function handleEvent(event) {
-                if (event.type === "token") {
+                if (event.type === "provisional") {
+                    if (completionReceived || streamFailed || accumulatedAnswer) {
+                        return;
+                    }
+                    if (typeof event.text === "string" && event.text) {
+                        provisionalAnswer = event.text;
+                    } else if (typeof event.content === "string") {
+                        provisionalAnswer += event.content;
+                    }
+                    if (Array.isArray(event.citations)) {
+                        provisionalCitations = event.citations;
+                    }
+                    if (provisionalAnswer) {
+                        contentDiv.innerHTML = renderMarkdown(provisionalAnswer);
+                    }
+                    renderCitations(assistantMsgEl, provisionalCitations);
+                    scrollToBottom();
+                } else if (event.type === "token") {
+                    provisionalAnswer = "";
+                    provisionalCitations = [];
                     if (accumulatedAnswer === "") {
                         contentDiv.innerHTML = "";
                     }
-                    accumulatedAnswer += event.content;
+                    accumulatedAnswer += event.content || "";
                     contentDiv.innerHTML = renderMarkdown(accumulatedAnswer);
+                    renderCitations(assistantMsgEl, finalCitations);
                     scrollToBottom();
                 } else if (event.type === "citations") {
-                    finalCitations = event.citations || [];
+                    finalCitations = Array.isArray(event.citations) ? event.citations : [];
+                    if (accumulatedAnswer || provisionalAnswer || !finalCitations.length) {
+                        renderCitations(assistantMsgEl, finalCitations);
+                    }
                 } else if (event.type === "crisis") {
+                    provisionalAnswer = "";
+                    provisionalCitations = [];
+                    finalCitations = [];
+                    renderCitations(assistantMsgEl, []);
                     accumulatedAnswer = event.content;
                     assistantMsgEl.querySelector(".message-body")?.classList.add("crisis-box");
                     contentDiv.innerHTML = renderMarkdown(accumulatedAnswer);
@@ -981,13 +1018,21 @@ document.addEventListener("DOMContentLoaded", () => {
                     if (event.passages_omitted) passagesWereTrimmed = true;
                 } else if (event.type === "done") {
                     completionReceived = true;
+                    provisionalAnswer = "";
+                    provisionalCitations = [];
                     responseKind = event.response_kind || "";
                     responseScope = event.search_scope || {};
-                    if (event.cached_replay && event.answer) {
+                    if (typeof event.replace_answer === "string") {
+                        accumulatedAnswer = event.replace_answer;
+                        contentDiv.innerHTML = renderMarkdown(accumulatedAnswer);
+                    } else if (event.cached_replay && event.answer) {
+                        accumulatedAnswer = event.answer;
+                        contentDiv.innerHTML = renderMarkdown(accumulatedAnswer);
+                    } else if (!accumulatedAnswer && typeof event.answer === "string") {
                         accumulatedAnswer = event.answer;
                         contentDiv.innerHTML = renderMarkdown(accumulatedAnswer);
                     }
-                    if (!finalCitations.length && event.citations) {
+                    if (Array.isArray(event.citations)) {
                         finalCitations = event.citations;
                     }
                     if (event.is_truncated) {
@@ -997,9 +1042,7 @@ document.addEventListener("DOMContentLoaded", () => {
                         truncNotice.textContent = "⚠️ Câu trả lời đạt giới hạn token tối đa nên có thể chưa hoàn tất trọn vẹn.";
                         assistantMsgEl.querySelector(".message-body")?.appendChild(truncNotice);
                     }
-                    if (finalCitations && finalCitations.length > 0) {
-                        renderCitations(assistantMsgEl, finalCitations);
-                    }
+                    renderCitations(assistantMsgEl, finalCitations);
                     if (event.resolved_processing_level) {
                         const metaBox = document.createElement("div");
                         metaBox.className = "processing-meta text-muted";
@@ -1062,7 +1105,13 @@ document.addEventListener("DOMContentLoaded", () => {
                         if (sessionActiveTitle) sessionActiveTitle.textContent = event.session_title || "Cuộc trò chuyện";
                         if (sessionBar) sessionBar.style.display = "flex";
                         loadSessions(inputSessionSearch ? inputSessionSearch.value.trim() : "");
-                    } else if (!sessionsApiSupported) {
+                    } else if (
+                        !sessionsApiSupported
+                        && accumulatedAnswer
+                        && !event.is_truncated
+                        && responseKind !== "generation_failed"
+                        && responseKind !== "technical_error"
+                    ) {
                         clientChatHistory.push({ role: "user", content: query });
                         clientChatHistory.push({ role: "assistant", content: accumulatedAnswer });
                     }
@@ -1073,9 +1122,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     }
                 } else if (event.type === "error") {
                     streamFailed = true;
+                    clearUncommittedUi();
                     const prefix = event.gpu_busy ? "⚠️" : "❌ Lỗi:";
-                    accumulatedAnswer += `\n\n${prefix} ${event.content}`;
-                    contentDiv.innerHTML = renderMarkdown(accumulatedAnswer);
+                    contentDiv.innerHTML = renderMarkdown(`${prefix} ${event.content || "Lượt xử lý chưa hoàn tất."}`);
                     responseKind = event.response_kind || "technical_error";
                     responseScope = event.search_scope || {};
                     addRecoveryActions(assistantMsgEl, query, responseScope, {
@@ -1132,12 +1181,16 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         } catch (err) {
             if (!completionReceived) {
+                clearUncommittedUi();
                 const isBusy = err.message.includes("GPU") || err.message.includes("bận");
                 const prefix = isBusy ? "⚠️" : "❌";
                 const errorText = document.createElement("p");
                 errorText.className = isBusy ? "text-warning" : "text-danger";
                 errorText.textContent = `${prefix} ${err.message}`;
-                contentDiv.replaceChildren(errorText);
+                contentDiv.innerHTML = renderMarkdown(`${prefix} ${err.message}`);
+                if (typeof contentDiv.replaceChildren === "function") {
+                    contentDiv.replaceChildren(errorText);
+                }
                 const failedScope = responseScope.kind ? responseScope : (selectedSourcePage ? {
                     kind: selectedSourceMode,
                     document_id: selectedSourcePage.doc_id,
@@ -1624,9 +1677,30 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    const renderedCitationBoxes = new WeakMap();
+
     function renderCitations(assistantMsgEl, citations) {
-        if (!citations || !citations.length) return;
-        const msgBody = assistantMsgEl.querySelector(".message-body");
+        const prev = renderedCitationBoxes.get(assistantMsgEl);
+        const hasCitations = Array.isArray(citations) && citations.length > 0;
+        const nextSig = hasCitations ? JSON.stringify(citations) : "";
+        if (prev && prev.sig === nextSig) return;
+        const msgBody = assistantMsgEl?.querySelector?.(".message-body");
+        function detachPrevBox(box) {
+            if (!box) return;
+            box.innerHTML = "";
+            box.remove?.();
+            if (msgBody && Array.isArray(msgBody.children)) {
+                const idx = msgBody.children.indexOf(box);
+                if (idx >= 0) msgBody.children.splice(idx, 1);
+            }
+        }
+        if (!hasCitations) {
+            if (prev?.box) {
+                detachPrevBox(prev.box);
+                renderedCitationBoxes.delete(assistantMsgEl);
+            }
+            return;
+        }
         if (!msgBody) return;
         const citBox = document.createElement("div");
         citBox.className = "citations-block";
@@ -1747,7 +1821,17 @@ document.addEventListener("DOMContentLoaded", () => {
             attachOriginalPage();
             citBox.appendChild(detail);
         });
-        msgBody.appendChild(citBox);
+        if (prev?.box) {
+            if (typeof prev.box.replaceWith === "function") {
+                prev.box.replaceWith(citBox);
+            } else {
+                detachPrevBox(prev.box);
+                msgBody.appendChild(citBox);
+            }
+        } else {
+            msgBody.appendChild(citBox);
+        }
+        renderedCitationBoxes.set(assistantMsgEl, { sig: nextSig, box: citBox });
     }
 
     function appendMessage(role, text, options = {}) {

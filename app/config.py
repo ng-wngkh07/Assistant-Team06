@@ -109,7 +109,7 @@ def is_src_auto_watch_enabled() -> bool:
 # Deterministic source-bound QA calculation topic toggles (area & entropy stay closed until verified sources exist).
 QA_CALC_TOPIC_DEFAULTS = {
     "area": False,
-    "mean": False,
+    "mean": True,
     "entropy": False,
     "taxi": True,
 }

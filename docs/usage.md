@@ -16,7 +16,7 @@ Rendering can still substitute missing fonts or misdisplay legacy text and embed
 
 ## Processing levels and result states
 
-Fast (`standard`) is the default. Careful processing adds a claim-to-evidence audit and may return an unverified result if that audit cannot finish. Complex-question suggestions let you select careful; they do not automatically send another request. The API still accepts explicit `auto` for compatibility.
+Fast (`standard`) is the default. Some answers show a verified point and its citation while the rest of the answer is still generating. The completed answer contains the final citations and is saved to the conversation when history is enabled. Supported calculations backed by the selected source can complete on the CPU while the model is busy. Careful processing adds a claim-to-evidence audit and may return an unverified result if that audit cannot finish. Complex-question suggestions let you select careful; they do not automatically send another request. The API still accepts explicit `auto` for compatibility.
 
 An ambiguous question may require clarification. A narrow page scope or missing evidence may require a different source. A model error or interrupted generation should remain an explicit failure, not a fabricated answer. Retrieval scores are ranking signals, not probabilities of correctness.
 
@@ -49,6 +49,8 @@ Exact quote validation checks source membership. It does not certify the educati
 Use study tools to find exercises and available answers, create practice questions and revisit uncertain responses. Exercise sources and answer sources are separate. Review progress stored in the browser applies to that browser; it is not a synchronized learner account.
 
 For topic practice, select an authored subject (`GET /api/learning/topics` reports `dedicated` vs `mention_only` source coverage alongside `dedicated_document_count`), a count from 1 to 10, and easy, medium or hard difficulty, or generate topic flashcards directly via `POST /api/learning/flashcards` (rendered in the study-material modal's `flashcards` tab). Browser generation streams stage progress through `POST /api/learning/generate/stream` (with fallback to `POST /api/learning/generate`), and scanned PDF uploads that use fast bounded initial OCR schedule background full-document CPU OCR continuation without delaying initial study-set delivery. Topic extraction matches normalized loanword spelling variants such as `vectơ`/`vecto` and `vector`, as well as numbered workbook items across exercise sections. The application checks candidates against the selected source and requested level. If it cannot verify the full set, it reports the returned count and an explicit shortage; a partial set is not completion of the requested task. Medium and hard practice do not silently fall back to easy missing-phrase questions. Inspect the question, alternatives, answer explanation and source together.
+
+When a local document study set has some grounded cards but still needs more, the app can request an additional batch. Easy quiz refills may include a reserve candidate. The app still returns only the items that pass the relevant source checks and reports any shortage.
 
 ## Study planning
 
