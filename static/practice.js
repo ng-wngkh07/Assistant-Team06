@@ -33,11 +33,13 @@ document.addEventListener("DOMContentLoaded", () => {
     const exerciseTopic = document.getElementById("exercise-topic");
     const exerciseSolveMissing = document.getElementById("exercise-solve-missing");
     const btnLearningExercises = document.getElementById("btn-learning-exercises");
+    const btnExportExercises = document.getElementById("btn-export-exercises-pdf");
     const learningExerciseStatus = document.getElementById("learning-exercise-status");
     const learningExerciseResults = document.getElementById("learning-exercise-results");
     let selectedScope = null;
     let practiceSession = null;
     let lastExerciseItems = [];
+    let exerciseResult = null;
     let questionIndex = 0;
     let quizResults = [];
     let requestPending = false;
@@ -49,6 +51,7 @@ document.addEventListener("DOMContentLoaded", () => {
         window.ARYMPracticeState = {
             getSession: () => practiceSession,
             getLastExercises: () => lastExerciseItems,
+            getExerciseResult: () => exerciseResult,
         };
     }
 
@@ -1014,6 +1017,9 @@ document.addEventListener("DOMContentLoaded", () => {
         if (requestPending) return;
         requestPending = true;
         if (btnLearningExercises) btnLearningExercises.disabled = true;
+        if (btnExportExercises) btnExportExercises.disabled = true;
+        exerciseResult = null;
+        lastExerciseItems = [];
         if (learningExerciseStatus) learningExerciseStatus.textContent = `Đang tìm bài tập cho chủ đề «${topic}»…`;
         learningExerciseResults?.replaceChildren();
         try {
@@ -1021,10 +1027,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 topic,
                 limit: 20,
                 solve_missing: solveMissing,
+                include_result_id: true,
             };
             const data = await postJson("/api/learning/exercises", body);
             const items = data.items || [];
-            lastExerciseItems = items;
             if (!items.length) {
                 if (learningExerciseStatus) learningExerciseStatus.textContent = `Không tìm thấy bài tập nào cho chủ đề «${topic}» trong thư viện tài liệu.`;
             } else {
@@ -1032,12 +1038,20 @@ document.addEventListener("DOMContentLoaded", () => {
                 for (const item of items) {
                     learningExerciseResults.appendChild(renderLearningExercise(item));
                 }
+                lastExerciseItems = items;
+                if (data.result_id) {
+                    exerciseResult = { id: data.result_id, topic };
+                }
             }
         } catch (error) {
+            learningExerciseResults?.replaceChildren();
             if (learningExerciseStatus) learningExerciseStatus.textContent = error.message;
         } finally {
             requestPending = false;
             if (btnLearningExercises) btnLearningExercises.disabled = false;
+            if (btnExportExercises) {
+                btnExportExercises.disabled = !exerciseResult || btnExportExercises.hasAttribute("aria-busy");
+            }
         }
     }
 

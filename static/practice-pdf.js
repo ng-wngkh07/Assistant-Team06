@@ -23,9 +23,9 @@
     }, 250);
   }
 
-  async function downloadPdfFromPost(payload, statusEl) {
-    if (statusEl) {
-      statusEl.textContent = `Đang tạo file PDF bài tập cho chủ đề «${payload.topic}» (kèm bảng đáp án đối chiếu cuối trang)…`;
+  async function downloadPdfFromPost(payload, statusEl, {topic = payload.topic, isCurrent = () => true} = {}) {
+    if (statusEl && isCurrent()) {
+      statusEl.textContent = `Đang tạo file PDF bài tập cho chủ đề «${topic}» (kèm bảng đáp án đối chiếu cuối trang)…`;
     }
     const res = await fetch('/api/learning/export-pdf', {
       method: 'POST',
@@ -37,13 +37,13 @@
       throw new Error(errData.detail || `Không thể xuất PDF (HTTP ${res.status})`);
     }
     const blob = await res.blob();
-    const safeSlug = String(payload.topic || 'bai-tap')
+    const safeSlug = String(topic || 'bai-tap')
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'chude';
     triggerBlobDownload(blob, `arym-bai-tap-${safeSlug}.pdf`);
-    if (statusEl) {
-      statusEl.textContent = `✅ Đã xuất file PDF bài tập chủ đề «${payload.topic}» kèm đáp án đối chiếu ở cuối trang.`;
+    if (statusEl && isCurrent()) {
+      statusEl.textContent = `✅ Đã xuất file PDF bài tập chủ đề «${topic}» kèm đáp án đối chiếu ở cuối trang.`;
     }
   }
 
@@ -105,31 +105,26 @@
   }
 
   async function handleExportExercisesPdf() {
-    const topicInput = document.getElementById('exercise-topic');
     const statusEl = document.getElementById('learning-exercise-status');
     const btnEl = document.getElementById('btn-export-exercises-pdf');
-    const topic = (topicInput?.value || '').trim();
-    if (!topic) {
-      if (statusEl) {
-        statusEl.textContent = 'Vui lòng nhập chủ đề bài tập trước khi xuất PDF.';
-      }
-      topicInput?.focus();
-      return;
-    }
+    const getResult = () => window.ARYMPracticeState?.getExerciseResult?.();
+    const result = getResult();
+    if (!result || !btnEl || btnEl.disabled) return;
 
-    if (btnEl) btnEl.disabled = true;
+    const isCurrent = () => getResult() === result;
+    btnEl.disabled = true;
+    btnEl.setAttribute('aria-busy', 'true');
     try {
       await downloadPdfFromPost(
-        {
-          topic,
-          difficulty: 'medium',
-        },
-        statusEl
+        { result_id: result.id },
+        statusEl,
+        { topic: result.topic, isCurrent }
       );
     } catch (err) {
-      if (statusEl) statusEl.textContent = err.message || 'Không xuất được PDF.';
+      if (statusEl && isCurrent()) statusEl.textContent = err.message || 'Không xuất được PDF.';
     } finally {
-      if (btnEl) btnEl.disabled = false;
+      btnEl.removeAttribute('aria-busy');
+      btnEl.disabled = !getResult();
     }
   }
 

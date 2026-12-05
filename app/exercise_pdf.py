@@ -122,6 +122,8 @@ def _normalize_item(raw: dict[str, Any], idx: int) -> dict[str, Any]:
 
     if raw_answer is not None and str(raw_answer).strip():
         answer = clean_for_pdf_export(raw_answer)
+    elif ans_status == "unverified":
+        answer = "Chưa có đáp án đã xác minh"
     else:
         answer = "Chưa có đáp án chính thức trong tài liệu nguồn (Unavailable)"
         if not ans_status:
@@ -169,6 +171,16 @@ def _normalize_item(raw: dict[str, Any], idx: int) -> dict[str, Any]:
         code for t in raw_texts for code in extract_unresolved_pua_codepoints(t)
     ))
 
+    if not explanation:
+        if ans_status == "model_verified":
+            explanation = "Lời giải AI đã qua kiểm tra tự động."
+        elif ans_status == "unverified":
+            explanation = "Chưa xác minh được lời giải."
+        elif ans_status == "missing":
+            explanation = "Tài liệu nguồn chưa cung cấp đáp án chính thức."
+        else:
+            explanation = "Đối chiếu trực tiếp nội dung trích dẫn từ tài liệu nguồn bên dưới."
+
     return {
         "index": idx,
         "question": question_text or f"Bài tập {idx}",
@@ -176,7 +188,7 @@ def _normalize_item(raw: dict[str, Any], idx: int) -> dict[str, Any]:
         "choices": choices,
         "answer": answer,
         "correct_choice_text": correct_choice_text,
-        "explanation": explanation or ("Đối chiếu trực tiếp nội dung trích dẫn từ tài liệu nguồn bên dưới." if ans_status != "missing" else "Tài liệu nguồn chưa cung cấp đáp án chính thức."),
+        "explanation": explanation,
         "source_title": source_title,
         "page_num": page_num,
         "snippet": snippet,
@@ -349,6 +361,13 @@ def _build_questions_html(
     """
 
 
+def _is_missing_answer(item: dict[str, Any]) -> bool:
+    status = item["answer_status"]
+    return status == "missing" or (
+        not status and ("unavailable" in item["answer"].lower() or "chưa" in item["answer"].lower())
+    )
+
+
 def _build_answer_key_html(
     *,
     topic: str,
@@ -358,11 +377,14 @@ def _build_answer_key_html(
     quick_cells = []
     for it in items:
         ans_st = it.get("answer_status")
-        is_missing = ans_st == "missing" or "unavailable" in it["answer"].lower() or "chưa" in it["answer"].lower()
-        if is_missing:
+        if _is_missing_answer(it):
             quick_cells.append(f"<span><b>Câu {it['index']}:</b> Chưa có đáp án chính thức</span>")
         elif ans_st in ("model_solved", "model_output"):
             quick_cells.append(f"<span><b>Câu {it['index']}:</b> {_esc(it['answer'])} (Đề xuất)</span>")
+        elif ans_st == "model_verified":
+            quick_cells.append(f"<span><b>Câu {it['index']}:</b> {_esc(it['answer'])} (AI đã kiểm tra tự động)</span>")
+        elif ans_st == "unverified":
+            quick_cells.append(f"<span><b>Câu {it['index']}:</b> Chưa có đáp án đã xác minh</span>")
         else:
             quick_cells.append(f"<span><b>Câu {it['index']}:</b> {_esc(it['answer'])}</span>")
     quick_summary = " &nbsp;|&nbsp; ".join(quick_cells)
@@ -375,13 +397,16 @@ def _build_answer_key_html(
 
         status_label = ""
         ans_st = item.get("answer_status")
-        is_missing = ans_st == "missing" or "unavailable" in item["answer"].lower() or "chưa" in item["answer"].lower()
-        if is_missing:
+        if _is_missing_answer(item):
             ans_heading = f"Câu {item['index']} — Trạng thái đáp án: Chưa có đáp án chính thức"
             status_label = ' <span style="font-size: 8pt; color: #b91c1c; font-weight: bold;">[Chưa có đáp án chính thức trong tài liệu nguồn]</span>'
         elif ans_st in ("model_solved", "model_output"):
             ans_heading = f"Câu {item['index']} — Đáp án đề xuất bởi mô hình: {ans_display}"
             status_label = ' <span style="font-size: 8pt; color: #0369a1; font-weight: bold;">[Lời giải đề xuất bởi mô hình]</span>'
+        elif ans_st == "model_verified":
+            ans_heading = f"Câu {item['index']} — Lời giải AI đã qua kiểm tra tự động: {ans_display}"
+        elif ans_st == "unverified":
+            ans_heading = f"Câu {item['index']} — Chưa xác minh được đáp án: {ans_display}"
         elif ans_st == "source_document":
             ans_heading = f"Câu {item['index']} — Đáp án từ tài liệu gốc: {ans_display}"
             status_label = ' <span style="font-size: 8pt; color: #15803d; font-weight: bold;">[Đáp án từ tài liệu gốc]</span>'

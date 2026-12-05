@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import re
+from contextlib import closing
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -12,8 +13,10 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.account_services import AccountService
 from app.dialogue import DialogueBusyError, acquire_inference
 from app.exercise_pdf import generate_exercise_worksheet_pdf
+from app.exercise_results import ExerciseResultStore
 from app.gpu_lock import GPUBusyError
 from app.input_policy import BIDI_OVERRIDES, validate_topic_input
 from app.practice import PracticeGenerationError, PracticeSessionNotFound
@@ -23,6 +26,7 @@ from app.runtime_health import runtime_failure_message
 logger = logging.getLogger("psychology_agent")
 
 router = APIRouter()
+_exercise_results = AccountService(ExerciseResultStore(), ExerciseResultStore)
 
 
 def _bank_refresh_kwargs(target_fn: Any, refresh: bool) -> dict[str, Any]:
@@ -172,6 +176,7 @@ class LearningExercisesRequest(BaseModel):
     topic: str
     limit: int = Field(default=10, ge=1, le=20)
     solve_missing: bool = False
+    include_result_id: bool = False
     model: Optional[str] = None
     processing_level: Optional[str] = "careful"
 
@@ -441,8 +446,26 @@ async def list_learning_exercises(req: LearningExercisesRequest):
             model=_srv.DEFAULT_CHAT_MODEL,
         )
 
+    def run_exportable_search():
+        lookup = _srv.document_lookup
+        # Detect a reindex that committed while the ordered results were being collected.
+        with closing(lookup.connect()) as db:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            result = project_public_response(run_exercises())
+            items = result.get("items")
+            if items:
+                result_id = _exercise_results.save(req.topic, items, lookup)
+                if result_id is None or version != db.execute("PRAGMA data_version").fetchone()[0]:
+                    raise HTTPException(status_code=409, detail="Tài liệu nguồn đã thay đổi. Hãy tìm lại bài tập.")
+                result["result_id"] = result_id
+            return result
+
     try:
+        if req.include_result_id:
+            return await run_in_threadpool(run_exportable_search)
         return project_public_response(await run_in_threadpool(run_exercises))
+    except HTTPException:
+        raise
     except Exception as exc:
         _raise_learning_http_error(
             exc,
@@ -478,7 +501,14 @@ class LearningExportPdfRequest(BaseModel):
     difficulty: Literal["easy", "medium", "hard"] = "medium"
     practice_id: Optional[str] = Field(default=None, max_length=64)
     material_id: Optional[str] = Field(default=None, max_length=64)
+    result_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
     questions: Optional[list[dict[str, Any]]] = None
+
+    @model_validator(mode="after")
+    def validate_result_selector(self) -> "LearningExportPdfRequest":
+        if self.result_id is not None and (self.practice_id or self.material_id):
+            raise ValueError("Chỉ chọn một nguồn bài tập để xuất PDF.")
+        return self
 
 
 def _safe_pdf_filename(topic: str) -> str:
@@ -522,7 +552,26 @@ async def export_topic_exercises_pdf(req: LearningExportPdfRequest):
     from app import server as _srv
 
     questions: list[dict[str, Any]] = []
-    if req.practice_id:
+    topic = req.topic
+    if req.result_id is not None:
+        result = _exercise_results.get(req.result_id)
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Kết quả tìm bài tập không còn khả dụng. Hãy tìm lại bài tập rồi xuất PDF.",
+            )
+        for doc_id, revision in result.source_revisions.items():
+            status = await run_in_threadpool(
+                _srv.document_lookup.inspect_document_status, doc_id=doc_id, include_revision=True,
+            )
+            if status.get("revision") != revision:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Tài liệu nguồn đã thay đổi. Hãy tìm lại bài tập rồi xuất PDF.",
+                )
+        topic = result.topic
+        questions = result.items
+    elif req.practice_id:
         try:
             questions = _srv.practice_service.get_session_questions_with_answers(req.practice_id)
         except PracticeSessionNotFound:
@@ -602,12 +651,12 @@ async def export_topic_exercises_pdf(req: LearningExportPdfRequest):
 
     pdf_bytes = await run_in_threadpool(
         generate_exercise_worksheet_pdf,
-        topic=req.topic,
+        topic=topic,
         course=req.course,
         difficulty=req.difficulty,
         questions=questions,
     )
-    filename = _safe_pdf_filename(req.topic)
+    filename = _safe_pdf_filename(topic)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
