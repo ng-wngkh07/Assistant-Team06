@@ -49,6 +49,7 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 - Remove archived historical training/evaluation scripts (`scripts/archive/`), one-off offline curation/evaluation/pending-workspace scripts, unreferenced offline trial/ledger/teacher modules, and unregistered one-off Codex/training test files so the public repository retains active technical product code and test suites (`app/run_ledger.py`, `CHANGELOG.md`).
 
 ### Fixed
+- Exercise PDF export preserves the list and order shown in the latest search, including source citations and answer provenance.
 - Fast comparisons explicitly cover each source-supported definition, relationship, and requested mechanism. Coverage gaps still trigger the existing recovery path.
 - Fixed citation boundaries when adjacent PDF sentences share a line.
 - Improved passage selection for focused definitions and comparisons, retaining full context when evidence is ambiguous or spans multiple passages.

@@ -106,7 +106,7 @@ class DocumentLookup:
         if not cols or "id" not in cols or "filename" not in cols:
             return []
         base_cols = ["d.id", "d.filename", "d.clean_title", "d.total_pages"]
-        extra_cols = [c for c in ("filepath", "file_size", "file_hash", "status") if c in cols]
+        extra_cols = [c for c in ("filepath", "file_size", "file_hash", "status", "updated_at") if c in cols]
         select_exprs = ", ".join([*base_cols, *(f"d.{c}" for c in extra_cols), "COUNT(c.id) AS chunk_count"])
         clauses = []
         params = []
@@ -173,17 +173,19 @@ class DocumentLookup:
         self,
         doc_id: Optional[int] = None,
         filename: Optional[str] = None,
+        *,
+        include_revision: bool = False,
     ) -> dict:
         """Inspect whether an indexed library document exists and strictly matches its original file."""
         inst_dict = getattr(self, "__dict__", {})
         cls = type(self)
         # Honor legacy test monkeypatches on document()/document_by_filename() while
         # keeping unpatched production lookups strictly bound to disk freshness.
-        if doc_id is not None and (
+        if not include_revision and doc_id is not None and (
             "document" in inst_dict or cls.document is not DocumentLookup.document
         ):
             return self._status_from_legacy_lookup(self.document(doc_id))
-        if filename and (
+        if not include_revision and filename and (
             "document_by_filename" in inst_dict
             or cls.document_by_filename is not DocumentLookup.document_by_filename
         ):
@@ -219,7 +221,7 @@ class DocumentLookup:
                 "message": "Định danh tệp tài liệu nguồn không hợp lệ hoặc nằm ngoài phạm vi hỗ trợ.",
                 "doc": None,
             }
-        return {
+        result = {
             "exists": True,
             "fresh": True,
             "status": "fresh",
@@ -227,6 +229,11 @@ class DocumentLookup:
             "message": "",
             "doc": self._public_doc_summary(row),
         }
+        if include_revision:
+            result["revision"] = tuple(
+                row.get(key) for key in ("filename", "file_hash", "status", "updated_at", "chunk_count")
+            )
+        return result
 
     def documents(self):
         with closing(self.connect()) as db:
