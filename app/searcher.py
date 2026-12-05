@@ -9,11 +9,17 @@ import sys
 import threading
 import unicodedata
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Union, Collection, Tuple
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+_REQUEST_QUERY_VEC_CACHE: ContextVar[Optional[Dict[Tuple[str, str], List[float]]]] = ContextVar(
+    "hybrid_searcher_query_vec_cache",
+    default=None,
+)
 
 from app.config import (
     DB_PATH, DEFAULT_TOP_K, FTS_WEIGHT, SEMANTIC_WEIGHT,
@@ -62,6 +68,10 @@ class HybridSearcher:
         self._stale_sidecar_entry: Optional[tuple] = None
         self._vec_cache_lock = threading.Lock()
         self._semantic_matrix_cache: Optional[Dict[str, Any]] = None
+        self._tree_searcher_lock = threading.Lock()
+        self._tree_searcher_cache: Optional[Tuple[tuple, Any]] = None
+        self._allow_semantic_matrix_cache = False
+        self._scoped_chunk_ids_getter = None
 
     @property
     def db_path(self) -> Path:
@@ -76,6 +86,8 @@ class HybridSearcher:
         self._stale_sidecar_entry = None
         with self._vec_cache_lock:
             self._semantic_matrix_cache = None
+        with self._tree_searcher_lock:
+            self._tree_searcher_cache = None
         if hasattr(self, "topic_router"):
             self.topic_router.db_path = self._db_path
 
@@ -1151,10 +1163,17 @@ class HybridSearcher:
             if not compatible:
                 return []
 
+        cached_qvec = None
+        cache_map = _REQUEST_QUERY_VEC_CACHE.get()
         try:
-            if use_native:
+            cached_qvec = cache_map.get((query, str(expected_identity))) if cache_map is not None else None
+            if cached_qvec is not None:
+                query_vec = cached_qvec
+            elif use_native:
                 from app.native_embedding import NativeEmbeddingClient
                 query_vec = NativeEmbeddingClient().get_embedding(query, expected_identity=expected_identity)
+                if query_vec is not None and cache_map is not None:
+                    cache_map[(query, str(expected_identity))] = list(query_vec)
             else:
                 from app.gpu_lock import gpu_coordinator
                 with gpu_coordinator.acquire_for_inference():
@@ -1165,7 +1184,7 @@ class HybridSearcher:
         if query_vec is None:
             return []
 
-        if not use_native:
+        if not use_native and cached_qvec is None:
             try:
                 post_identity = getattr(self.ollama, "embedding_identity", lambda model: None)(embed_model)
             except Exception as exc:
@@ -1173,6 +1192,8 @@ class HybridSearcher:
                 return []
             if post_identity != expected_identity:
                 return []
+            if cache_map is not None:
+                cache_map[(query, str(expected_identity))] = list(query_vec)
 
         q_arr = np.array(query_vec, dtype=np.float32)
         q_norm = np.linalg.norm(q_arr)
@@ -1195,18 +1216,23 @@ class HybridSearcher:
                     return []
                 if eff_doc_id is not None:
                     mask = doc_ids == int(eff_doc_id)
-                    sub_matrix = matrix[mask]
-                    sub_cids = chunk_ids[mask]
                 elif eff_doc_ids is not None:
                     id_arr = np.fromiter((int(i) for i in eff_doc_ids), dtype=np.int64)
                     if id_arr.size == 0:
                         return []
                     mask = np.isin(doc_ids, id_arr)
-                    sub_matrix = matrix[mask]
-                    sub_cids = chunk_ids[mask]
                 else:
-                    sub_matrix = matrix
-                    sub_cids = chunk_ids
+                    mask = np.ones(len(chunk_ids), dtype=bool)
+                scoped_getter = getattr(self, "_scoped_chunk_ids_getter", None)
+                if callable(scoped_getter):
+                    scoped_ids = scoped_getter()
+                    if scoped_ids is not None:
+                        if not scoped_ids:
+                            return []
+                        scoped_arr = np.fromiter((int(cid) for cid in scoped_ids), dtype=np.int64)
+                        mask = mask & np.isin(chunk_ids, scoped_arr)
+                sub_matrix = matrix[mask]
+                sub_cids = chunk_ids[mask]
                 if sub_matrix.shape[0] == 0:
                     return []
                 sims = sub_matrix @ q_arr
@@ -1291,7 +1317,7 @@ class HybridSearcher:
         dim: int,
         use_native: bool,
     ) -> Optional[tuple]:
-        if (
+        if not getattr(self, "_allow_semantic_matrix_cache", False) and (
             type(self).get_connection is not HybridSearcher.get_connection
             or "get_connection" in self.__dict__
         ):
@@ -1365,15 +1391,27 @@ class HybridSearcher:
             cached = self._semantic_matrix_cache
             if cached is not None and cached["stat_key"] == stat_key and cached["data_ver"] == sig[4]:
                 return cached
-        rows = conn.execute(
-            """
-            SELECT c.id, c.doc_id, c.text, c.embedding,
-                   p.text_sha256, p.model_digest, p.vector_sha256, p.dimensions, p.full_text
-            FROM chunks c JOIN corpus_vector_provenance p ON p.chunk_id = c.id
-            WHERE c.embedding IS NOT NULL AND p.model_digest = ? AND p.full_text = 1 AND p.dimensions = ?
-            """,
-            (expected_identity, dim),
-        ).fetchall()
+        table_prefix = "main." if getattr(self, "_allow_semantic_matrix_cache", False) else ""
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT c.id, c.doc_id, c.text, c.embedding,
+                       p.text_sha256, p.model_digest, p.vector_sha256, p.dimensions, p.full_text
+                FROM {table_prefix}chunks c JOIN {table_prefix}corpus_vector_provenance p ON p.chunk_id = c.id
+                WHERE c.embedding IS NOT NULL AND p.model_digest = ? AND p.full_text = 1 AND p.dimensions = ?
+                """,  # nosec B608
+                (expected_identity, dim),
+            ).fetchall()
+        except sqlite3.Error:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.doc_id, c.text, c.embedding,
+                       p.text_sha256, p.model_digest, p.vector_sha256, p.dimensions, p.full_text
+                FROM chunks c JOIN corpus_vector_provenance p ON p.chunk_id = c.id
+                WHERE c.embedding IS NOT NULL AND p.model_digest = ? AND p.full_text = 1 AND p.dimensions = ?
+                """,
+                (expected_identity, dim),
+            ).fetchall()
         valid_rows, matrix = self._validate_semantic_rows(rows, expected_identity, dim, use_native)
         entry = {
             "stat_key": stat_key,
@@ -1385,6 +1423,109 @@ class HybridSearcher:
         with self._vec_cache_lock:
             self._semantic_matrix_cache = entry
         return entry
+
+    @contextmanager
+    def query_embedding_scope(
+        self,
+        prefetch_queries: Optional[Collection[str]] = None,
+        embed_model: Optional[str] = DEFAULT_EMBED_MODEL,
+    ):
+        """Scope request-local query vector reuse and optionally batch native query embeddings."""
+        existing = _REQUEST_QUERY_VEC_CACHE.get()
+        if existing is not None:
+            cache_map = existing
+            token = None
+        else:
+            cache_map = {}
+            token = _REQUEST_QUERY_VEC_CACHE.set(cache_map)
+        try:
+            if prefetch_queries and embed_model and sys.platform == "darwin":
+                self._prefetch_native_query_vectors(cache_map, list(prefetch_queries), embed_model)
+            yield cache_map
+        finally:
+            if token is not None:
+                _REQUEST_QUERY_VEC_CACHE.reset(token)
+
+    def _prefetch_native_query_vectors(
+        self,
+        cache_map: Dict[Tuple[str, str], List[float]],
+        queries: List[str],
+        embed_model: str,
+    ) -> None:
+        clean_queries = [
+            q_clean
+            for q_clean in dict.fromkeys(normalize_vietnamese_text(q) for q in queries if q)
+            if q_clean
+        ]
+        if len(clean_queries) < 2:
+            return
+        native_embed_models = {"bge-m3-mlx-fp16", "bge-m3-mlx", "native-bge"}
+        if embed_model not in native_embed_models and "mlx" not in str(embed_model):
+            # Check installed provenance digest before assuming native BGE
+            try:
+                with self._connection() as conn:
+                    row = conn.execute(
+                        "SELECT model_digest FROM corpus_vector_provenance WHERE full_text=1 LIMIT 1"
+                    ).fetchone()
+                    installed_digest = row[0] if row else None
+            except sqlite3.Error:
+                installed_digest = None
+            if installed_digest and installed_digest.startswith("ollama-sha256:"):
+                return
+            if os.getenv("EMBED_BACKEND") == "ollama":
+                return
+        elif os.getenv("EMBED_BACKEND") == "ollama":
+            return
+
+        from app.native_embedding import BGE_NATIVE_IDENTITY, NativeEmbeddingClient, _ORIG_NATIVE_GET_EMBEDDING
+        if NativeEmbeddingClient.get_embedding is not _ORIG_NATIVE_GET_EMBEDDING:
+            return
+        if not NativeEmbeddingClient.available():
+            return
+        expected_identity = BGE_NATIVE_IDENTITY
+        try:
+            with self._connection() as conn:
+                compatible = conn.execute(
+                    """
+                    SELECT 1 FROM chunks c JOIN corpus_vector_provenance p ON p.chunk_id=c.id
+                    WHERE c.embedding IS NOT NULL AND p.model_digest=? AND p.full_text=1 LIMIT 1
+                    """,
+                    (expected_identity,),
+                ).fetchone()
+            if not compatible:
+                return
+            vecs = NativeEmbeddingClient().get_embeddings_batch_cached(
+                clean_queries,
+                expected_identity=expected_identity,
+            )
+            for q_clean, vec in zip(clean_queries, vecs):
+                if vec is not None:
+                    cache_map[(q_clean, expected_identity)] = vec
+        except Exception as exc:
+            logger.debug("Batch query embedding prefetch skipped: %s", type(exc).__name__)
+
+    def _get_tree_searcher(self, sidecar_path: Path):
+        from app.retrieval_tree import TreeSearcher
+        key = (
+            id(TreeSearcher),
+            str(sidecar_path.resolve()),
+            self._path_stat_sig(sidecar_path),
+            str(self.db_path.resolve()),
+            str(self._src_dir) if self._src_dir is not None else "",
+            str(self._data_dir) if self._data_dir is not None else "",
+        )
+        with self._tree_searcher_lock:
+            cached = self._tree_searcher_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            ts = TreeSearcher(
+                sidecar_path,
+                source_db=self.db_path,
+                src_dir=self._src_dir,
+                data_dir=self._data_dir,
+            )
+            self._tree_searcher_cache = (key, ts)
+            return ts
 
     def search_hybrid(
         self,
@@ -1401,7 +1542,7 @@ class HybridSearcher:
         Execute Hybrid Search combining FTS5 and Vector Search via Reciprocal Rank Fusion (RRF).
         Supports topic routing into document candidates with global fallback when scoped evidence appears inadequate under heuristic check.
         """
-        with freshness_request_scope():
+        with freshness_request_scope(), self.query_embedding_scope():
             return self._search_hybrid_scoped(
                 query=query,
                 top_k=top_k,
@@ -1476,14 +1617,8 @@ class HybridSearcher:
                     document_id=document_id,
                     document_ids=document_ids,
                 )
-            from app.retrieval_tree import TreeSearcher
             try:
-                tree_searcher = TreeSearcher(
-                    sidecar_path,
-                    source_db=self.db_path,
-                    src_dir=self._src_dir,
-                    data_dir=self._data_dir,
-                )
+                tree_searcher = self._get_tree_searcher(sidecar_path)
                 results = tree_searcher.search_hybrid(
                     query=query_clean,
                     top_k=top_k,

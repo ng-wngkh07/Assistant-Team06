@@ -141,6 +141,35 @@ def _store_lru_snapshot(cache_store: OrderedDict, key, snap, *, max_entries: int
             mx.clear_cache()
 
 
+def _find_longest_prefix_snapshot(
+    cache_store: OrderedDict | None,
+    model_id_key: tuple[str, str],
+    target_tokens: list[int],
+    *,
+    min_len: int = 16,
+):
+    """Return `(snap, prefix_len)` for the longest cached prefix of `target_tokens`."""
+    if not cache_store or len(target_tokens) < min_len:
+        return None, 0
+    best_snap = None
+    best_len = 0
+    for key, snap in cache_store.items():
+        if not isinstance(key, tuple) or len(key) != 3:
+            continue
+        if key[:2] != model_id_key:
+            continue
+        pref = key[2]
+        if not isinstance(pref, tuple):
+            continue
+        plen = len(pref)
+        if plen < min_len or plen > len(target_tokens) or plen <= best_len:
+            continue
+        if tuple(target_tokens[:plen]) == pref:
+            best_snap = snap
+            best_len = plen
+    return best_snap, best_len
+
+
 def _prepare_stream_prefix_cache(
     model,
     tokenizer,
@@ -190,31 +219,53 @@ def _prepare_stream_prefix_cache(
                 "warmed": False,
             }
         else:
-            sys_snap = None
-            sys_reused = False
-            if sys_tokens:
+            best_snap, best_len = _find_longest_prefix_snapshot(
+                context_prefix_store, model_id_key, ctx_tokens, min_len=max(16, len(sys_tokens))
+            )
+            sys_best_snap, sys_best_len = _find_longest_prefix_snapshot(
+                prefix_cache_store, model_id_key, ctx_tokens, min_len=16
+            )
+            if sys_best_snap is not None and sys_best_len > best_len:
+                best_snap, best_len = sys_best_snap, sys_best_len
+
+            reused_len = best_len if best_snap is not None else 0
+            if best_snap is None and sys_tokens:
                 sys_key = (*model_id_key, tuple(sys_tokens))
                 sys_snap = prefix_cache_store.get(sys_key)
                 if sys_snap is not None:
                     prefix_cache_store.move_to_end(sys_key)
-                    sys_reused = True
+                    best_snap = sys_snap
+                    best_len = len(sys_tokens)
+                    reused_len = len(sys_tokens)
                 else:
+                    sub_snap, sub_len = _find_longest_prefix_snapshot(
+                        prefix_cache_store, model_id_key, sys_tokens, min_len=16
+                    )
                     sys_snap = _fill_prefix_snapshot(
                         model,
                         sys_tokens,
                         prefill_step_size=prefill_step_size,
+                        base_snap=sub_snap,
+                        base_len=sub_len,
                     )
                     _store_lru_snapshot(prefix_cache_store, sys_key, sys_snap, max_entries=10)
-            snap = _fill_prefix_snapshot(
-                model,
-                ctx_tokens,
-                prefill_step_size=prefill_step_size,
-                base_snap=sys_snap,
-                base_len=len(sys_tokens) if sys_snap is not None else 0,
-            )
+                    best_snap = sys_snap
+                    best_len = len(sys_tokens)
+                    reused_len = sub_len if sub_snap is not None else 0
+
+            if best_snap is not None and best_len == len(ctx_tokens):
+                snap = best_snap
+            else:
+                snap = _fill_prefix_snapshot(
+                    model,
+                    ctx_tokens,
+                    prefill_step_size=prefill_step_size,
+                    base_snap=best_snap,
+                    base_len=best_len if best_snap is not None else 0,
+                )
             _store_lru_snapshot(context_prefix_store, ctx_key, snap, max_entries=4)
             diagnostics = {
-                "reused_tokens": len(sys_tokens) if sys_reused else 0,
+                "reused_tokens": reused_len,
                 "prefix_tokens": len(ctx_tokens),
                 "scope": "worker_context_prefix_kv",
                 "warmed": True,
@@ -226,23 +277,29 @@ def _prepare_stream_prefix_cache(
 
     key = (*model_id_key, tuple(sys_tokens))
     cached = prefix_cache_store.get(key)
-    reused = cached is not None
+    reused_len = len(sys_tokens) if cached is not None else 0
     if cached is not None:
         prefix_cache_store.move_to_end(key)
         snap = cached
     else:
+        sub_snap, sub_len = _find_longest_prefix_snapshot(
+            prefix_cache_store, model_id_key, sys_tokens, min_len=16
+        )
         snap = _fill_prefix_snapshot(
             model,
             sys_tokens,
             prefill_step_size=prefill_step_size,
+            base_snap=sub_snap,
+            base_len=sub_len,
         )
+        reused_len = sub_len if sub_snap is not None else 0
         _store_lru_snapshot(prefix_cache_store, key, snap, max_entries=10)
 
     diagnostics = {
-        "reused_tokens": len(sys_tokens) if reused else 0,
+        "reused_tokens": reused_len,
         "prefix_tokens": len(sys_tokens),
         "scope": "worker_system_prefix_kv",
-        "warmed": not reused,
+        "warmed": cached is None,
     }
     if not clone:
         return tokens[len(sys_tokens):], {}, diagnostics

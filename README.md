@@ -17,7 +17,7 @@ Hosted deployment is the main delivery target, with account uploads and historie
 - Ask questions about an indexed document or account-private attachment, retain source scope in follow-ups and open the supporting passages and originals.
 - Search and read documents, inspect PDF pages or extracted reading sections, and download authorized originals.
 - Generate quizzes, flashcards and topic practice; inspect the actual returned count, answer, explanation and source.
-- Use **Nhanh** (Fast) or **Kiểm tra kỹ** (Careful). Careful adds a source audit; it does not guarantee correctness.
+- Use **Nhanh** (Fast) to see source-checked points as they become available, or choose **Kiểm tra kỹ** (Careful) for an additional source audit.
 - Review recognized timetable rows, add commitments and deadlines, approve study sessions and export an iCalendar file.
 - Keep account-isolated uploads, conversation history and planner data across backend restarts. Browser-only review items have separate persistence limits.
 
