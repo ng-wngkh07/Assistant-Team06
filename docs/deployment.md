@@ -1,6 +1,6 @@
 # Running, deploying and updating
 
-Study Agent supports a local installation and a hosted website backed by one persistent native model host. The code repository does not contain a deployed URL, private library, database or weights. Publishing to GitHub or static hosting does not execute the Python backend or native model worker.
+Study Agent supports a local installation and a hosted website backed by one persistent native model host. The code repository contains application code and technical documentation only (private libraries, databases, vectors and weights remain outside Git; see [README](../README.md) for the current hosted website link). Publishing to GitHub or static hosting does not execute the Python backend or native model worker.
 
 ## Local startup
 

@@ -1,86 +1,130 @@
 # Study Agent
 
-Study Agent is a source-grounded learning web application. Learners ask questions, open the cited originals, generate practice and plan study time. The browser interface is also labelled **ARYM — Adaptive Revision Yields Mastery**. One FastAPI backend in `app/` serves the primary interface in `static/`.
+Study Agent is a source-grounded learning web application. Learners ask questions, open cited source passages and originals, generate practice sets and flashcards, extract exercises, and plan study schedules. The browser interface is also labelled **ARYM — Adaptive Revision Yields Mastery**. One FastAPI backend in `app/` serves the primary interface in `static/`.
 
-## Choose how to use it
+## Use the live website (no installation needed)
+
+- **Live Web App:** **[https://study-agent.tail88c52d.ts.net/](https://study-agent.tail88c52d.ts.net/)**
+- **Health & API Docs:** [`/api/health`](https://study-agent.tail88c52d.ts.net/api/health) · [`/docs`](https://study-agent.tail88c52d.ts.net/docs)
+
+Open the live URL directly in your browser without installing Python or model weights on your computer:
+
+1. Open [https://study-agent.tail88c52d.ts.net/](https://study-agent.tail88c52d.ts.net/) and sign in (or create an account if self-registration is enabled on the host).
+2. Ask grounded questions across the hosted library or your own uploaded documents, inspect citations, generate topic flashcards/quizzes and document study sets, search or extract workbook exercises to PDF, or build an `.ics` study schedule from a timetable image.
+3. Account uploads, conversation histories, and confirmed study schedules stay isolated per account on the backend host across restarts.
+
+> [!NOTE]
+> Live availability depends on the operator's persistent native model host staying online. Public Git contains application code and technical documentation only; private course libraries, databases, vectors, and model weights remain hosted server-side and are not bundled in Git.
+
+## Choose how to run it
 
 | Mode | What you need | Where processing and data live |
 | --- | --- | --- |
-| Hosted website | The operator's HTTPS URL and an invited account | On the configured backend host; uploads leave your browser and are stored privately for your account |
-| Operator/developer backend | Git/ZIP, Python and the platform setup below | On the backend host; generation needs separately installed local models |
-| Developer search-only demo | Web dependencies and public synthetic fixtures | An isolated `data/team-demo` library, with no model download |
-
-Hosted deployment is the main delivery target, with account uploads and histories stored separately on the server; local source-checkout execution remains supported for operators and developers. This repository does not publish a live service URL or include private course documents, databases, vectors or weights. A GitHub push is code publication, not a running backend. Operators follow [deployment](docs/deployment.md) and the [native host runbook](docs/native-host-pilot.md) — including zero-cost HTTPS options via Cloudflare Quick Tunnel (`*.trycloudflare.com`), Tailscale Funnel (`*.ts.net`), or DuckDNS + Caddy TLS — before sharing a link.
+| **Live hosted website** | A modern browser and account login at [https://study-agent.tail88c52d.ts.net/](https://study-agent.tail88c52d.ts.net/) | On the operator's backend host; personal uploads leave your browser and are stored privately for your account |
+| **Self-hosted local setup (full AI)** | Git/ZIP, Python 3.12 (+ Python 3.13 MLX runtime on Apple Silicon macOS, or Ollama on Windows) and local model weights | Fully on your own machine (`http://127.0.0.1:8000`); no external cloud model calls |
+| **Search-only developer demo** | Python web dependencies and public synthetic fixtures | Isolated `data/team-demo` FTS5 index on your machine; no model downloads |
 
 ## What you can do
 
-- Ask questions about an indexed document or account-private attachment, retain source scope in follow-ups and open the supporting passages and originals.
-- Search and read documents, inspect PDF pages or extracted reading sections, and download authorized originals.
-- Generate quizzes, flashcards and topic practice; inspect the actual returned count, answer, explanation and source.
-- Use **Nhanh** (Fast) to see source-checked points as they become available, or choose **Kiểm tra kỹ** (Careful) for an additional source audit.
-- Review recognized timetable rows, add commitments and deadlines, approve study sessions and export an iCalendar file.
-- Keep account-isolated uploads, conversation history and planner data across backend restarts. Browser-only review items have separate persistence limits.
+- **Source-grounded Q&A (`💬 Hỏi đáp`):** Ask questions against an indexed library, selected document/page, or account-private upload (`.pdf`, `.docx`, `.pptx`, `.txt`, `.md`, `.png`, `.jpeg`, `.webp` up to 100 MB), keep attachment scope in follow-ups, switch between **Nhanh** (Fast) and **Kiểm tra kỹ** (Careful), and open supporting passages or exact original PDF pages.
+- **Topic Practice, Flashcards & Exercise Extraction (`✍️ Tạo bài tập`):** Generate topic quizzes and flashcards (`1–10` questions/cards across `easy`, `medium`, `hard`), track mistakes in **Ôn tập**, generate quiz/flashcard sets from uploaded files (with single-mode `0` counts allowed for either mode), search/extract source exercises by topic or page range, and export answer-keyed PDFs.
+- **Timetable Extraction & Study Planner (`📅 Lịch học`):** Recognize timetable images via local vision/OCR, review and edit drafts, add weekly routines and task deadlines, generate non-conflicting study proposals, lock/reschedule sessions, and export RFC-5545 `.ics` calendars or `.zip` lesson bundles.
 
-An answer must preserve the source's conditions and acknowledge insufficient evidence. A citation identifier, exact quotation or successful model call alone does not prove the answer correct.
+An answer must preserve the source's conditions and acknowledge insufficient evidence. A citation identifier, exact quotation, or successful model call alone does not establish factual correctness without inspecting the cited passage.
 
-## Operator/developer quick start: search-only demo
+## Install and run locally on your own machine
 
-### macOS
+Follow one of the setups below if you want to run your own private instance locally.
 
-Install Git and Python 3.12, then run:
+### Option A: Full local setup on macOS (Apple Silicon — Native MLX)
+
+Requires Git, **Python 3.12** (web backend), and **Python 3.13** (native Apple Silicon MLX runtime). Ollama is not the macOS QA target; inference runs locally via MLX **Qwen3.5 9B 4-bit** and **BGE-M3**.
 
 ```bash
 git clone https://github.com/ng-wngkh07/Assistant-Team06.git
 cd Assistant-Team06
+
+# 1. Web backend environment (Python 3.12)
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python scripts/dev.py serve --profile demo
+.venv/bin/python -m pip check
+
+# 2. Native MLX model worker environment (Python 3.13)
+python3.13 -m venv .train-venv
+.train-venv/bin/python -m pip install -r requirements-mlx.txt
+.train-venv/bin/python -m pip check
+
+# 3. Download pinned local Qwen3.5 9B 4-bit (~5.95 GB) and BGE-M3 (~1.14 GB) weights
+.train-venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('mlx-community/Qwen3.5-9B-4bit', revision='8b2b98c00a6b4d291155e4890773ca8f769aee53', local_dir='data/models/qwen3.5-9b-4bit')"
+.train-venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('mlx-community/bge-m3-mlx-fp16', revision='a37eddded9a6a1273a87fb8b0da0d1cdbd98aeec', local_dir='data/models/bge-m3-mlx-fp16')"
+
+# 4. Configure source/data paths, verify readiness, and launch
+cp .env.example .env
+.venv/bin/python scripts/dev.py check --profile local --require-model
+.venv/bin/python scripts/dev.py serve --profile local --open-browser
 ```
 
-### Windows
+You can also start a local macOS session with `Start Study Agent.command`, or run a detached background service using [scripts/backend_service.py](scripts/backend_service.py) and the reusable templates in [launchers/macos/backend-quick-start/](launchers/macos/backend-quick-start/README.md). See [macOS setup](README_MAC.md) for optional Apple Vision/Tesseract OCR setup and troubleshooting.
 
-With Git installed, open PowerShell:
+### Option B: Full local setup on Windows 10/11 (Local Ollama)
+
+Requires Windows 10/11 64-bit PowerShell and Git (or the [main ZIP](https://github.com/ng-wngkh07/Assistant-Team06/archive/refs/heads/main.zip) extracted locally). The setup script installs Python 3.12, Ollama, Tesseract OCR, and local Ollama models (MLX is unsupported on Windows):
 
 ```powershell
 git clone https://github.com/ng-wngkh07/Assistant-Team06.git
 cd Assistant-Team06
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DemoOnly
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Profile demo
+
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Profile local
 ```
 
-Without Git, download the [main ZIP](https://github.com/ng-wngkh07/Assistant-Team06/archive/refs/heads/main.zip), extract it and run the same setup/start scripts from the extracted directory.
+Open **http://127.0.0.1:8000** (or launch later with `Start Study Agent.bat`). See [Windows setup](README_WINDOWS.md) for environment customization and troubleshooting.
 
-Open **http://127.0.0.1:8000**. Stop your server with Ctrl+C. Keyword search and document viewing use public fixtures without model downloads. Generated QA, semantic retrieval and image recognition need the [macOS](README_MAC.md) or [Windows](README_WINDOWS.md) full-model setup. Demo startup builds only its isolated fixture index.
+### Option C: Quick search-only demo (no model download)
 
-## Operator backend and source ingestion
+Run the web interface and SQLite FTS5 keyword search over the public synthetic debugging fixtures without downloading model weights:
 
-Learners use the operator's HTTPS link and invited account; no backend or model installation is needed on their computers. Operators use the platform guide to install model prerequisites on the backend host. Configure permitted source and data directories using [.env.example](.env.example) and [configuration](docs/configuration.md), then run `python scripts/dev.py check --profile local --require-model` and `python scripts/dev.py serve --profile local` with the project Python executable (or manage a session-detached macOS backend instance with [scripts/backend_service.py](scripts/backend_service.py) and the reusable templates in [launchers/macos/backend-quick-start/](launchers/macos/backend-quick-start/README.md) using a private JSON config outside Git). By default, `--profile local` uses configured `AGENT_SRC_DIR` (`src`) and `AGENT_DATA_DIR` (`data`) and reports a missing/empty library honestly rather than seeding a sample `data/user-library`; explicit operator import of a reviewed [knowledge pack](docs/knowledge-packs.md) uses `--install-pack` with both `KNOWLEDGE_PACK_PATH` and `KNOWLEDGE_PACK_SHA256`, and no public pack release or complete course library is claimed here.
+- **macOS:**
+  ```bash
+  git clone https://github.com/ng-wngkh07/Assistant-Team06.git
+  cd Assistant-Team06
+  python3.12 -m venv .venv
+  .venv/bin/python -m pip install -r requirements.txt
+  .venv/bin/python scripts/dev.py serve --profile demo --open-browser
+  ```
+- **Windows:**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DemoOnly
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Profile demo
+  ```
 
-Local guest use can explicitly save uploads into the configured shared library. Authenticated uploads instead stay in the account's private store and cannot be added to shared `src/` through that upload control. Guest instant attachments are temporary; account originals and records are durable. See [usage](docs/usage.md) and [persistence](docs/service-persistence.md) for the distinction and backup procedure.
+Open **http://127.0.0.1:8000**. Stop any local foreground server with `Ctrl+C`.
 
-Operators can enable new-file detection with `STUDY_SRC_AUTO_WATCH=1` in the launching process environment. The watcher is off by default. Settled new supported files in `AGENT_SRC_DIR` are processed incrementally; changed or missing indexed originals require operator review/re-indexing and are excluded while stale. Without the watcher, synchronize manually. It neither watches account-private storage nor publishes documents or trains weights. See [configuration](docs/configuration.md#automatic-source-ingestion).
+## Sources, accounts & self-hosting online
 
-Supported attachments include PDF, DOCX, PPTX, TXT, Markdown, PNG, JPEG and WebP, up to 100 MB. Source-based generation requires readable content. DOCX reading sections are not physical print pages; PPTX image previews need a compatible local renderer or source-bound static rendition.
+- **Library & storage configuration:** By default, `--profile local` uses configured `AGENT_SRC_DIR` (`src`) and `AGENT_DATA_DIR` (`data`) from `.env` or environment variables (see [.env.example](.env.example) and [configuration](docs/configuration.md)). Missing/empty shared libraries report honestly without seeding sample data. Operators with a verified knowledge pack archive can import it explicitly via `python scripts/dev.py --install-pack --profile local` with `KNOWLEDGE_PACK_PATH` and `KNOWLEDGE_PACK_SHA256` ([knowledge packs](docs/knowledge-packs.md)).
+- **Shared vs. private uploads:** Local guest mode can optionally save uploads into shared `AGENT_SRC_DIR`; signed-in uploads remain in durable account-isolated storage (`STUDY_ACCOUNTS_DIR`) and are never promoted into shared retrieval or model training automatically ([usage](docs/usage.md), [persistence](docs/service-persistence.md)).
+- **Auto-watch for new local files:** Export `STUDY_SRC_AUTO_WATCH=1` before launch to detect settled new files in `AGENT_SRC_DIR` incrementally (off by default); changed or missing indexed files stay excluded until reviewed/re-indexed.
+- **Publishing your own local backend over HTTPS:** Keep the backend bound to `127.0.0.1:8000` with `STUDY_ACCOUNTS_REQUIRED=1`, `STUDY_ALLOW_REGISTRATION=0`, `STUDY_SECURE_COOKIES=1`, and `FORWARDED_ALLOW_IPS=127.0.0.1,::1`, then expose a single HTTPS origin using Cloudflare Quick Tunnel (`*.trycloudflare.com`), Tailscale Funnel (`*.ts.net`), or DuckDNS + Caddy TLS. Follow [deployment](docs/deployment.md) and the [native host runbook](docs/native-host-pilot.md) before sharing your own link.
 
 ## Models and release limits
 
-Apple Silicon uses pinned local **Qwen3.5 9B 4-bit through MLX** and native BGE-M3, with a separate native runtime and an 8192-token operational context. Windows uses local Ollama; this application's native MLX path is unsupported there. Model execution stays on the backend host, with no external model API or automatic cloud fallback. Public weight downloads are a separate installation step.
+Apple Silicon uses pinned local **Qwen3.5 9B 4-bit through MLX** and native BGE-M3 with an 8192-token operational context. Windows uses local Ollama. Model execution stays on the backend host, with no external model API or automatic cloud fallback.
 
-The selected base currently has **no accepted active adapter**; sequential single-function adapters are governed by fail-closed registries (`qa-9b.json`, `practice-9b.json`, and `planner-9b.json`) and remain unactivated (`HOLD`) until passing paired quality, safety, and latency acceptance gates. Adding or indexing a document changes retrieval, not model weights. Training and activation require separate permission and data, memory and quality gates; operators can inspect blockers read-only with `python scripts/audit_adapter_readiness.py --root . --strict` (while `scripts/dev.py check --profile local` reports index and `retrieval_tree.db` sidecar readiness). See [model selection](docs/model-selection.md), [local performance](docs/local-performance.md), and [RAG and LoRA requirements](docs/lora-architecture.md).
+The selected base currently has **no accepted active adapter**; sequential single-function adapters remain unactivated (`HOLD`) in `qa-9b.json`, `practice-9b.json`, and `planner-9b.json` until passing paired quality, safety, and latency acceptance gates. Adding or indexing documents updates retrieval only, not model weights. Operators can audit adapter readiness read-only with `python scripts/audit_adapter_readiness.py --root . --strict` and inspect corpus/model health with `python scripts/dev.py check --profile local`. See [model selection](docs/model-selection.md), [local performance](docs/local-performance.md), and [RAG and LoRA requirements](docs/lora-architecture.md).
 
-The account/persistence and request-admission foundation targets a ~20-user single-host pilot with per-account `dialogue.lock` isolation, bounded FIFO model queueing (`acquire_inference`), sliding-window rate limits, early body caps, HTTP/HTTPS security headers, per-account upload quotas, and `/api/health` + `backend_service.py` infrastructure checks, while keeping future multi-host scaling cleanly behind `AccountService`. Full hosted source/model acceptance, durable long-job handling, measured capacity and operational recovery remain separate release criteria. Do not infer production readiness from an available page or green tests. Source content, formulas, OCR and generated alternatives still need review.
+The account/persistence and request-admission layer targets a ~20-user single-host pilot with per-account `dialogue.lock` isolation, bounded FIFO inference queueing (`acquire_inference`), sliding-window rate limits, early body caps, HTTP/HTTPS security headers, per-account upload quotas, and `/api/health` readiness probes. Full production release checks are tracked independently in [Definition of Done](DEFINITION_OF_DONE.md).
 
 ## Documentation and contributions
 
-- [All guides](docs/README.md): learner, operator, developer and data/model workflows.
-- [Usage](docs/usage.md), [study planning](docs/study-planning.md) and [timetable review](docs/timetable-workflow.md).
-- [Deployment](docs/deployment.md), [configuration](docs/configuration.md) and [service persistence](docs/service-persistence.md).
-- [Architecture](docs/architecture.md), [testing](docs/testing.md), [contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md).
+- [All guides](docs/README.md): learner, operator, developer, and data/model workflows.
+- [Usage](docs/usage.md), [study planning](docs/study-planning.md), and [timetable workflow](docs/timetable-workflow.md).
+- [macOS setup](README_MAC.md), [Windows setup](README_WINDOWS.md), [configuration](docs/configuration.md), and [service persistence](docs/service-persistence.md).
+- [Deployment](docs/deployment.md), [native host pilot](docs/native-host-pilot.md), and [web deployment assessment](docs/web-deployment.md).
+- [Architecture](docs/architecture.md), [testing](docs/testing.md), [contributing](CONTRIBUTING.md), and [changelog](CHANGELOG.md).
 
-Changes affecting workflows or use must update README, CONTRIBUTING and the relevant guides in the same change; an unaffected entry file needs a specific PR explanation. See the [documentation rule](docs/documentation.md#required-documentation-updates). The running `/docs` page is the API reference.
-
-The [public debugging fixtures](tests/fixtures/EXTENDED_CORPUS.md) cover twelve synthetic subjects and a fictional timetable. They are test inputs, not a complete real learning library or an approved training dataset.
+Changes affecting installation, configuration, workflows, or use must update `README.md`, `CONTRIBUTING.md`, and affected guides in the same change (or explain why an entry file is unaffected). See the [documentation rule](docs/documentation.md#required-documentation-updates). The [public debugging fixtures](tests/fixtures/EXTENDED_CORPUS.md) cover twelve synthetic subjects and a fictional timetable for testing only.
 
 ## License
 
-Code uses the [MIT license](LICENSE). Documents, images and model weights retain their own licenses and access restrictions. Keep credentials and private runtime assets outside public Git; see [Security](SECURITY.md).
+Code uses the [MIT license](LICENSE). Documents, images, and model weights retain their own licenses and access restrictions. Keep credentials and private runtime assets outside public Git; see [Security](SECURITY.md).
