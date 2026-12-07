@@ -593,7 +593,7 @@ class StudyMaterialManager:
 
         def estimate_cost(cand_passages: List[Dict[str, Any]]) -> int:
             prompt_q = build_quiz_prompt(cand_passages, count=min(3, quiz_count), difficulty=difficulty) if quiz_count > 0 else ""
-            prompt_f = build_flashcards_prompt(cand_passages, count=min(5, flashcard_count)) if flashcard_count > 0 else ""
+            prompt_f = build_flashcards_prompt(cand_passages, count=min(5, flashcard_count), difficulty=difficulty) if flashcard_count > 0 else ""
             messages_q = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt_q},
@@ -1312,7 +1312,7 @@ class StudyMaterialManager:
                     refill_passages = list(admitted_passages)
                     flash_prompt = ''
                     while refill_passages:
-                        cand_flash = build_flashcards_prompt(refill_passages, count=batch_flash_target)
+                        cand_flash = build_flashcards_prompt(refill_passages, count=batch_flash_target, difficulty=difficulty)
                         if excluded:
                             cand_flash += '\nKhông lặp lại các cụm đã chọn: ' + json.dumps(excluded, ensure_ascii=False)
                         if prompt_fits(cand_flash):
@@ -2486,6 +2486,7 @@ class StudyMaterialManager:
         filename: str,
         clean_title: Optional[str] = None,
         count: int = 5,
+        difficulty: str = "medium",
         model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate strict quote-verified flashcards from pre-selected source passages."""
@@ -2505,6 +2506,7 @@ class StudyMaterialManager:
             extracted,
             quiz_count=0,
             flashcard_count=count,
+            difficulty=difficulty,
             model=model,
         )
 
@@ -2624,12 +2626,68 @@ class StudyMaterialManager:
         if raw_b is None and mat.get("filename"):
             raw_b = self._raw_files.get(mat["filename"])
 
+    @staticmethod
+    def score_private_semantic(
+        results: List[Dict[str, Any]],
+        query: str,
+        embed_model: Optional[str],
+    ) -> None:
+        """Attach cosine semantic_score on private upload chunks using the active local embedder."""
+        import math
+        import os
+        import sys
+        if sys.platform != "darwin" or not results or not query or not embed_model:
+            return
+        if os.getenv("EMBED_BACKEND") == "ollama":
+            return
+        native_models = {"bge-m3", "bge-m3-mlx-fp16", "bge-m3-mlx", "native-bge"}
+        if embed_model not in native_models and "mlx" not in str(embed_model):
+            return
+        try:
+            from app.native_embedding import NativeEmbeddingClient
+
+            client = NativeEmbeddingClient()
+            if not client.available(client.model_dir):
+                return
+            texts = [query] + [str(c.get("text") or "") for c in results]
+            vectors = client.get_embeddings_batch_cached(texts)
+        except Exception as exc:
+            logger.debug("Private semantic scoring skipped: %s", type(exc).__name__)
+            return
+
+        if not vectors or vectors[0] is None:
+            return
+        q_vec = vectors[0]
+        q_norm = math.sqrt(sum(float(x) * float(x) for x in q_vec))
+        if q_norm <= 0 or not math.isfinite(q_norm):
+            return
+
+        for chunk, d_vec in zip(results, vectors[1:]):
+            if not d_vec or len(d_vec) != len(q_vec):
+                continue
+            d_norm = math.sqrt(sum(float(x) * float(x) for x in d_vec))
+            if d_norm <= 0 or not math.isfinite(d_norm):
+                continue
+            dot = sum(float(a) * float(b) for a, b in zip(q_vec, d_vec))
+            if math.isfinite(dot):
+                chunk["semantic_score"] = round(max(0.0, dot / (q_norm * d_norm)), 4)
+
+        if len(results) > 1:
+            results.sort(
+                key=lambda r: (
+                    round(float(r.get("semantic_score") or 0.0) + (0.15 if float(r.get("fts_score") or 0.0) > 0 else 0.0), 4),
+                    float(r.get("fts_score") or 0.0),
+                ),
+                reverse=True,
+            )
+
     def search_private(
         self,
         material_id: str,
         query: str,
         page_num: Optional[int] = None,
         top_k: int = 8,
+        embed_model: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Fallback search for non-account or single-user mode."""
         mat = self.get_material(material_id)
@@ -2669,7 +2727,10 @@ class StudyMaterialManager:
                     "download_url": f"/api/materials/download?material_id={material_id}",
                 })
         results.sort(key=lambda x: x["fts_score"], reverse=True)
-        return results[:top_k]
+        trimmed = results[:top_k]
+        if trimmed and query and embed_model:
+            self.score_private_semantic(trimmed, query, embed_model)
+        return trimmed
 
 
 study_material_manager = StudyMaterialManager()

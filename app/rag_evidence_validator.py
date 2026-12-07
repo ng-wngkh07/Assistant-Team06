@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.bilingual_terms import (
     ACADEMIC_BILINGUAL_EQUIVALENTS,
@@ -26,15 +26,54 @@ def _normalize_loanword_terms_cf(text: str) -> str:
     return re.sub(r"\bv[eé]c[\s-]*t[oơ]\b", "vector", folded)
 
 
-def weak_keyword_evidence(query: str, chunks: list[dict]) -> bool:
+_UPLOAD_META_STOPWORDS = frozenset({
+    "according", "uploaded", "upload", "attached", "attach",
+    "file", "files", "document", "documents", "image", "images", "photo", "picture",
+    "say", "says", "pdf", "docx", "pptx", "txt", "md", "png", "jpg", "jpeg", "webp",
+    "vừa", "đính", "kèm", "tệp", "hình", "ảnh",
+})
+
+
+def _strip_attachment_filename_tokens(query: str, attachment_filename: Optional[str]) -> str:
+    """Remove explicit attached filename literals (e.g. newton_law.png) from lexical scoring."""
+    names = [attachment_filename] if attachment_filename else []
+    cleaned = query
+    for raw_name in names:
+        name_text = str(raw_name or "").strip()
+        if not name_text:
+            continue
+        cleaned = re.sub(re.escape(name_text), " ", cleaned, flags=re.I)
+        stem = name_text.rsplit(".", 1)[0]
+        if stem and len(stem) >= 3:
+            cleaned = re.sub(rf"(?<!\w){re.escape(stem)}(?!\w)", " ", cleaned, flags=re.I)
+    return cleaned
+
+
+def weak_keyword_evidence(
+    query: str,
+    chunks: list[dict],
+    attachment_filename: Optional[str] = None,
+) -> bool:
     """Require substantial lexical coverage for keyword-only retrieval, separating concept from directives."""
+    is_private_scope = bool(attachment_filename) or any(
+        isinstance(c, dict) and (c.get("is_private") or c.get("material_id")) for c in chunks
+    )
+    if is_private_scope:
+        fname_hint = attachment_filename or next(
+            (str(c.get("filename") or "") for c in chunks if isinstance(c, dict) and c.get("filename")),
+            None,
+        )
+        query = _strip_attachment_filename_tokens(query, fname_hint)
     query = re.sub(r"\bphát\s+biểu\b", " ", query, flags=re.I)
     query = re.sub(r"\b(?:vừa|mới|đã)\s+tải\s+lên\b", " ", query, flags=re.I)
     query = re.sub(r"\b(?:ở|về)\s+điểm\s+nào\b|\bđiểm\s+gì\b|\bkhác\s+(?:biệt\s+)?(?:gì|nhau)\b", " ", query, flags=re.I)
     query = re.sub(r"\bkhác\b(?=\s+[\w-]+(?:\s+[\w-]+){0,4}\s*(?:$|[?!.,]|(?:\s+(?:nào|sao)\b)))", " ", query, flags=re.I)
+    query = re.sub(r"(\d)([A-Za-z]+)", r"\1 \2", query)
     all_query_words = [w for w in re.findall(r"\w+", query.casefold()) if len(w) >= 2 and w not in QUERY_STOPWORDS]
+    if is_private_scope:
+        all_query_words = [w for w in all_query_words if w not in _UPLOAD_META_STOPWORDS]
     if not all_query_words:
-        return True
+        return not is_private_scope
 
     scope_tokens = set(extract_document_scope_tokens(query))
     concept_terms = {w for w in all_query_words if w not in DIRECTIVE_STOPWORDS and w not in scope_tokens}
@@ -44,6 +83,7 @@ def weak_keyword_evidence(query: str, chunks: list[dict]) -> bool:
     for chunk in chunks:
         c_text = chunk.get("text", "")
         c_norm = re.sub(r"([a-z])([A-Z])", r"\1 \2", c_text)
+        c_norm = re.sub(r"(\d)([A-Za-z]+)", r"\1 \2", c_norm)
         c_norm = re.sub(r"(?i)\b(ánh\s*)?(xạ)(tuyến\s*tính)\b", r"\1xạ \3", c_norm)
         c_norm = re.sub(r"(?i)\b(đại\s*)?(số)(tuyến\s*tính)\b", r"\1số \3", c_norm)
         c_words = set(re.findall(r"\w+", c_norm.casefold()))
@@ -306,14 +346,19 @@ def extract_quote_written_numbers(text: str) -> set[Decimal]:
     return found
 
 
-def has_relevant_evidence(query: str, chunks: list[dict]) -> bool:
+def has_relevant_evidence(
+    query: str,
+    chunks: list[dict],
+    attachment_filename: Optional[str] = None,
+) -> bool:
     if not chunks:
         return False
-    identifiers = re.findall(r"\b[A-Z][A-Z0-9]*(?:[-_][A-Z0-9]+)+\b|\b\d{7,}\b", query)
+    query_for_id = _strip_attachment_filename_tokens(query, attachment_filename) if attachment_filename else query
+    identifiers = re.findall(r"\b[A-Z][A-Z0-9]*(?:[-_][A-Z0-9]+)+\b|\b\d{7,}\b", query_for_id)
     source_text = "\n".join(str(c.get("text", "")) for c in chunks).casefold()
     if any(len(identifier) >= 8 and identifier.casefold() not in source_text for identifier in identifiers):
         return False
-    if not weak_keyword_evidence(query, chunks):
+    if not weak_keyword_evidence(query, chunks, attachment_filename=attachment_filename):
         return True
     return max(((chunk.get("semantic_score") or 0) for chunk in chunks), default=0) >= 0.52
 

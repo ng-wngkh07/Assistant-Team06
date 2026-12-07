@@ -900,6 +900,33 @@ document.addEventListener("DOMContentLoaded", () => {
             renderCitations(assistantMsgEl, []);
         }
 
+        let composerUnlocked = false;
+        function unlockComposer() {
+            if (composerUnlocked) return;
+            composerUnlocked = true;
+            isGenerating = false;
+            if (!completionReceived) {
+                if (userInput.value.trim()) {
+                    chatStatus.textContent = "Lượt xử lý gặp lỗi. Câu bạn đang soạn được giữ nguyên; dùng các nút bên dưới câu trả lời để thử lại hoặc sửa câu trước.";
+                } else {
+                    chatStatus.textContent = "Lượt xử lý gặp lỗi. Dùng các nút bên dưới câu trả lời để thử lại, sửa câu hỏi hoặc chọn nguồn khác.";
+                }
+            } else if (userInput.value.trim()) {
+                chatStatus.textContent = "Câu trước đã hoàn tất. Câu bạn đang soạn chưa được gửi.";
+            } else {
+                chatStatus.textContent = "";
+            }
+            btnSend.disabled = false;
+            if (btnClear) {
+                btnClear.disabled = false;
+                btnClear.title = "Bắt đầu cuộc trò chuyện mới";
+            }
+            if (btnNewChatSidebar) {
+                btnNewChatSidebar.disabled = false;
+                btnNewChatSidebar.title = "Bắt đầu cuộc trò chuyện mới";
+            }
+        }
+
         try {
             const reqBody = {
                 query: query,
@@ -1155,24 +1182,48 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
             }
 
+            const setStreamEofMarker = (val) => {
+                if (chatForm && typeof chatForm.setAttribute === "function") {
+                    chatForm.setAttribute("data-last-stream-eof", val);
+                }
+            };
+            setStreamEofMarker("pending");
+
             while (true) {
                 const { done, value } = await reader.read();
-                if (done) break;
+                if (value) {
+                    buffer += decoder.decode(value, { stream: !done });
+                    const lines = buffer.split("\n\n");
+                    buffer = lines.pop() || "";
 
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split("\n\n");
-                buffer = lines.pop();
-
-                for (const line of lines) {
-                    processRawLine(line);
+                    for (const line of lines) {
+                        processRawLine(line);
+                    }
+                }
+                if (completionReceived || streamFailed) {
+                    unlockComposer();
+                    userInput.focus();
+                }
+                if (done) {
+                    buffer += decoder.decode();
+                    if (buffer.trim()) {
+                        const remainingLines = buffer.split("\n\n");
+                        for (const line of remainingLines) {
+                            processRawLine(line);
+                        }
+                    }
+                    setStreamEofMarker("eof");
+                    break;
                 }
             }
 
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-                const remainingLines = buffer.split("\n\n");
-                for (const line of remainingLines) {
-                    processRawLine(line);
+            if (!completionReceived && !streamFailed) {
+                buffer += decoder.decode();
+                if (buffer.trim()) {
+                    const remainingLines = buffer.split("\n\n");
+                    for (const line of remainingLines) {
+                        processRawLine(line);
+                    }
                 }
             }
 
@@ -1198,30 +1249,13 @@ document.addEventListener("DOMContentLoaded", () => {
                 } : { kind: "library" });
                 addRecoveryActions(assistantMsgEl, query, failedScope, { technical: true });
             } else {
+                if (chatForm && typeof chatForm.setAttribute === "function") {
+                    chatForm.setAttribute("data-last-stream-eof", `error:${err && err.message ? err.message : err}`);
+                }
                 console.error("Post-completion stream error:", err);
             }
         } finally {
-            isGenerating = false;
-            if (!completionReceived) {
-                if (userInput.value.trim()) {
-                    chatStatus.textContent = "Lượt xử lý gặp lỗi. Câu bạn đang soạn được giữ nguyên; dùng các nút bên dưới câu trả lời để thử lại hoặc sửa câu trước.";
-                } else {
-                    chatStatus.textContent = "Lượt xử lý gặp lỗi. Dùng các nút bên dưới câu trả lời để thử lại, sửa câu hỏi hoặc chọn nguồn khác.";
-                }
-            } else if (userInput.value.trim()) {
-                chatStatus.textContent = "Câu trước đã hoàn tất. Câu bạn đang soạn chưa được gửi.";
-            } else {
-                chatStatus.textContent = "";
-            }
-            btnSend.disabled = false;
-            if (btnClear) {
-                btnClear.disabled = false;
-                btnClear.title = "Bắt đầu cuộc trò chuyện mới";
-            }
-            if (btnNewChatSidebar) {
-                btnNewChatSidebar.disabled = false;
-                btnNewChatSidebar.title = "Bắt đầu cuộc trò chuyện mới";
-            }
+            unlockComposer();
             userInput.focus();
         }
     });
@@ -3696,6 +3730,17 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         } catch (err) {
             removeAttachmentPreviewCard(previewKey);
+            if (inputEl && studyToolFileInput && inputEl === studyToolFileInput) {
+                // Prevent generating against a prior upload after the user explicitly attempted a replacement upload that failed
+                for (const [k] of Array.from(attachmentPreviewRegistry.entries())) {
+                    if (k.startsWith("upload-")) {
+                        removeAttachmentPreviewCard(k);
+                    }
+                }
+                currentInspectedAttachment = null;
+                window.sessionActiveAttachment = null;
+                syncGenerateButtonState();
+            }
             console.error("Upload material error:", err);
             alert(`Lỗi xử lý tài liệu: ${err.message || err}`);
             if (studyToolStatus) {
@@ -4019,7 +4064,10 @@ document.addEventListener("DOMContentLoaded", () => {
             if (!res.ok) throw new Error(data.detail || "Không thể tạo từ tài liệu thư viện");
 
             currentReq.completed = true;
+            inFlightGenerationFiles.delete(filename);
+            activeGenerationRequests.delete(requestId);
             completedMaterialsRegistry.set(filename, data.material);
+            currentStudyMaterial = data.material;
 
             const wasWaitingExplicitly = currentReq.isExplicitlyWaiting;
 
@@ -4063,6 +4111,8 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         } catch (err) {
             currentReq.error = err;
+            inFlightGenerationFiles.delete(filename);
+            activeGenerationRequests.delete(requestId);
             const wasWaiting = currentReq.isExplicitlyWaiting;
 
             if (currentModalRequestId === requestId) {

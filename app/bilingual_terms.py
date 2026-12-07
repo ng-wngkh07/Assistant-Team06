@@ -16,7 +16,9 @@ def _fold_bilingual_phrase(text: str) -> str:
 ACADEMIC_BILINGUAL_EQUIVALENTS: tuple[tuple[str, str], ...] = (
     # Math / Calculus / Linear Algebra / Probability / Logic
     ("derivative", "đạo hàm"),
+    ("antiderivative", "nguyên hàm"),
     ("integral", "tích phân"),
+    ("rate of change", "tốc độ thay đổi"),
     ("limit", "giới hạn"),
     ("calculus", "giải tích"),
     ("linear algebra", "đại số tuyến tính"),
@@ -75,6 +77,8 @@ ACADEMIC_BILINGUAL_EQUIVALENTS: tuple[tuple[str, str], ...] = (
     ("genetics", "di truyền học"),
     ("measurement", "đo lường"),
     ("force", "lực"),
+    ("mass", "khối lượng"),
+    ("newton's second law", "định luật 2 newton"),
     ("velocity", "vận tốc"),
     ("acceleration", "gia tốc"),
     ("momentum", "động lượng"),

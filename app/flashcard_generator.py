@@ -128,15 +128,27 @@ def extract_focused_flashcard_context(masked_quote: str, *, max_chars: int = 420
     return excerpt
 
 
-def build_flashcards_prompt(passages: List[Dict[str, Any]], count: int = 5) -> str:
+def build_flashcards_prompt(
+    passages: List[Dict[str, Any]],
+    count: int = 5,
+    difficulty: str = "medium",
+) -> str:
     """Prompt for source-grounded academic flashcards with shared-prefix passage layout."""
     combined_passages = format_study_passages(passages)
+    diff_norm = str(difficulty or "medium").strip().lower()
+    if diff_norm == "easy":
+        diff_guidance = "Mức độ Dễ (easy): ưu tiên thuật ngữ cơ bản, tên khái niệm cốt lõi hoặc định nghĩa trực tiếp."
+    elif diff_norm == "hard":
+        diff_guidance = "Mức độ Khó (hard): ưu tiên điều kiện áp dụng, ngoại lệ, cơ chế phân biệt hoặc giá trị/công thức chuyên sâu."
+    else:
+        diff_guidance = "Mức độ Trung bình (medium): ưu tiên nguyên lý, mối quan hệ nhân quả và cơ chế trọng tâm."
     return (
         "<passages>\n"
         f"{combined_passages}\n"
         "</passages>\n"
         "<task>\n"
         f"Tạo flashcards: chọn {count} cụm kiến thức trọng tâm để tạo thẻ điền khuyết từ các passage trên. "
+        f"{diff_guidance} "
         "answer là một cụm từ, định nghĩa, giá trị hoặc công thức CHÍNH XÁC, CHÉP NGUYÊN VĂN và xuất hiện ĐÚNG MỘT lần trong một passage (hoặc cụm dài hơn để không bị lặp). "
         "Không diễn giải, không đổi khoảng trắng, không tự đặt câu hỏi. "
         'Chỉ xuất JSON: {"flashcards":[{"answer":"","evidence_id":""}]}\n'

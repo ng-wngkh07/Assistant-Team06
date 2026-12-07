@@ -936,18 +936,22 @@ document.addEventListener("DOMContentLoaded", () => {
             if (learningGenerateStatus) learningGenerateStatus.textContent = "Vui lòng nhập hoặc chọn chủ đề để tạo Flashcard.";
             return;
         }
-        const flashInput = document.getElementById("study-flashcard-count");
-        const countRaw = Number(flashInput?.value || 5);
-        const count = Number.isInteger(countRaw) && countRaw >= 1 && countRaw <= 15 ? countRaw : 5;
+        const count = Number(learningCount?.value);
+        if (!Number.isInteger(count) || count < 1 || count > 10) {
+            if (learningGenerateStatus) learningGenerateStatus.textContent = "Số câu phải là số nguyên từ 1 đến 10.";
+            return;
+        }
+        const difficulty = ["easy", "medium", "hard"].includes(learningDifficulty?.value) ? learningDifficulty.value : "medium";
+        const diffLabel = difficulty === "easy" ? "Dễ" : difficulty === "hard" ? "Khó" : "Trung bình";
         if (requestPending) return;
         requestPending = true;
         if (btnLearningFlashcards) btnLearningFlashcards.disabled = true;
-        if (learningGenerateStatus) learningGenerateStatus.textContent = `⏳ Đang tạo ${count} flashcard cho chủ đề «${topic}»…`;
+        if (learningGenerateStatus) learningGenerateStatus.textContent = `⏳ Đang tạo ${count} flashcard (${diffLabel}) cho chủ đề «${topic}»…`;
         try {
-            const data = await postJson("/api/learning/flashcards", { topic, count });
+            const data = await postJson("/api/learning/flashcards", { topic, count, difficulty });
             const cards = data.flashcards || [];
             if (learningGenerateStatus) {
-                learningGenerateStatus.textContent = `✅ Đã tạo ${cards.length} flashcard cho chủ đề «${topic}».`;
+                learningGenerateStatus.textContent = `✅ Đã tạo ${cards.length} flashcard (${diffLabel}) cho chủ đề «${topic}».`;
             }
             if (typeof window !== "undefined" && typeof window.openStudyMaterialModal === "function") {
                 window.openStudyMaterialModal(data, { initialTab: "flashcards" });

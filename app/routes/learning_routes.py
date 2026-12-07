@@ -189,6 +189,7 @@ class LearningExercisesRequest(BaseModel):
 class LearningFlashcardsRequest(BaseModel):
     topic: str
     count: int = Field(default=5, ge=1, le=15, strict=True)
+    difficulty: Literal["easy", "medium", "hard"] = "medium"
     model: Optional[str] = None
 
     @field_validator("topic")
@@ -483,6 +484,7 @@ async def generate_topic_flashcards(req: LearningFlashcardsRequest):
             _srv.learning_service.flashcards,
             topic=req.topic,
             count=req.count,
+            difficulty=req.difficulty,
             model=req.model or _srv.DEFAULT_CHAT_MODEL,
             material_manager=_srv.study_material_manager,
         )
