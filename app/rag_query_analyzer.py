@@ -22,7 +22,7 @@ _BASE_QUERY_STOPWORDS = {
     "is", "are", "was", "were", "be", "do", "does", "did", "can", "could",
     "of", "in", "on", "to", "for", "from", "into", "about", "between",
     "this", "that", "these", "those", "which", "when", "where", "why", "who",
-    "an", "at", "by", "as", "or", "it", "its", "vs", "versus",
+    "an", "at", "by", "as", "or", "if", "it", "its", "vs", "versus",
 }
 QUERY_STOPWORDS = _BASE_QUERY_STOPWORDS | {_normalize_stopword(w) for w in _BASE_QUERY_STOPWORDS if _normalize_stopword(w)}
 

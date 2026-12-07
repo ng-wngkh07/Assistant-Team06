@@ -210,7 +210,7 @@ body.sidebar-open .sidebar-backdrop,
   width: 100% !important;
   max-width: 1280px !important;
   margin: 0 auto !important;
-  padding: 20px 24px 96px 24px !important;
+  padding: 20px 24px 120px 24px !important;
   box-sizing: border-box !important;
   gap: 14px !important;
 }
@@ -492,12 +492,44 @@ body.sidebar-open .sidebar-backdrop,
   flex: 1 1 0% !important;
   min-height: 0 !important;
   overflow-y: auto !important;
+  scroll-padding-bottom: 132px !important;
   width: 100% !important;
   max-width: 1320px !important;
   margin: 0 auto !important;
-  padding: 20px 24px 98px 24px !important;
+  padding: 20px 24px 24px 24px !important;
   box-sizing: border-box !important;
   gap: 16px !important;
+}
+
+/* Prevent column flex-shrink from collapsing active panels above the bottom ::after spacer */
+.learning-tools-panel:not([hidden]) > .tool-tabs,
+.learning-tools-panel:not([hidden]) > .tool-tab-panel:not([hidden]),
+.learning-tools-panel .tool-tab-panel:not([hidden]),
+.timetable-panel:not([hidden]) > * {
+  flex: 0 0 auto !important;
+  flex-shrink: 0 !important;
+  min-height: auto !important;
+}
+
+.learning-tools-panel button,
+.learning-tools-panel .btn,
+.learning-tools-panel a,
+.learning-tools-panel article,
+.learning-tools-panel details,
+.timetable-panel button,
+.timetable-panel .btn {
+  scroll-margin-bottom: 132px !important;
+}
+
+.learning-tools-panel:not([hidden])::after,
+.timetable-panel:not([hidden])::after {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 132px;
+  flex: 0 0 132px;
+  min-height: 132px;
+  pointer-events: none;
 }
 
 .learning-tools-panel .tool-tabs {
@@ -608,10 +640,11 @@ body.sidebar-open .sidebar-backdrop,
   flex: 1 1 0% !important;
   min-height: 0 !important;
   overflow-y: auto !important;
+  scroll-padding-bottom: 132px !important;
   width: 100% !important;
   max-width: 1380px !important;
   margin: 0 auto !important;
-  padding: 20px 24px 98px 24px !important;
+  padding: 20px 24px 120px 24px !important;
   box-sizing: border-box !important;
 }
 
@@ -759,7 +792,59 @@ body.sidebar-open .sidebar-backdrop,
   box-sizing: border-box !important;
 }
 
-/* Responsive fallback on narrow screens */
+/* High-contrast accessible link styling for dark cards (including visited PDF links) */
+.exercise-card a:not(.btn),
+.exercise-card a:not(.btn):visited,
+.practice-card a:not(.btn),
+.practice-card a:not(.btn):visited,
+.study-material-integrated-box a:not(.btn),
+.study-material-integrated-box a:not(.btn):visited,
+.document-result a:not(.btn),
+.document-result a:not(.btn):visited,
+.learning-exercise-card a:not(.btn),
+.learning-exercise-card a:not(.btn):visited,
+.source-exercise-card a:not(.btn),
+.source-exercise-card a:not(.btn):visited,
+#learning-exercise-results a:not(.btn),
+#learning-exercise-results a:not(.btn):visited,
+#practice-examples-results a:not(.btn),
+#practice-examples-results a:not(.btn):visited {
+  color: #93c5fd !important;
+  text-decoration: underline !important;
+  text-underline-offset: 2px;
+}
+
+.exercise-card a:not(.btn):hover,
+.practice-card a:not(.btn):hover,
+.study-material-integrated-box a:not(.btn):hover,
+.document-result a:not(.btn):hover,
+.learning-exercise-card a:not(.btn):hover,
+.source-exercise-card a:not(.btn):hover,
+#learning-exercise-results a:not(.btn):hover,
+#practice-examples-results a:not(.btn):hover {
+  color: #bfdbfe !important;
+}
+
+/* Responsive fallback on tablet & medium screens */
+@media (max-width: 1180px) {
+  .chat-header .header-brand-copy {
+    display: none !important;
+  }
+  .chat-header .header-brand-pill {
+    padding: 4px !important;
+  }
+  .chat-header {
+    width: calc(100vw - 24px) !important;
+    padding: 8px 14px !important;
+    gap: 8px !important;
+  }
+  .chat-header .icon-btn,
+  .chat-header .mode-button {
+    padding: 0 10px !important;
+    font-size: 12px !important;
+  }
+}
+
 @media (max-width: 1060px) {
   .arym-bento-grid,
   #tool-tab-practice .learning-topic-card {
@@ -767,6 +852,53 @@ body.sidebar-open .sidebar-backdrop,
   }
   #tool-tab-practice .learning-topic-card > .study-material-integrated-box {
     grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+  }
+}
+
+@media (max-width: 1040px) and (min-width: 641px) {
+  .chat-header {
+    bottom: 10px !important;
+    width: calc(100vw - 20px) !important;
+    padding: 8px 12px !important;
+    border-radius: 26px !important;
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+    row-gap: 6px !important;
+    column-gap: 8px !important;
+  }
+  .chat-header .header-brand-pill {
+    display: none !important;
+  }
+  .chat-header #btn-account-trigger {
+    max-width: 190px !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+  }
+  .qa-panel:not([hidden]) {
+    padding-bottom: 148px !important;
+  }
+  .learning-tools-panel:not([hidden]),
+  .timetable-panel:not([hidden]) {
+    padding-bottom: 32px !important;
+    scroll-padding-bottom: 168px !important;
+  }
+  .learning-tools-panel button,
+  .learning-tools-panel .btn,
+  .learning-tools-panel a,
+  .learning-tools-panel article,
+  .learning-tools-panel details,
+  .timetable-panel button,
+  .timetable-panel .btn {
+    scroll-margin-bottom: 168px !important;
+  }
+  .learning-tools-panel:not([hidden])::after,
+  .timetable-panel:not([hidden])::after {
+    width: 100%;
+    height: 168px;
+    flex: 0 0 168px;
+    min-height: 168px;
   }
 }
 
@@ -948,13 +1080,33 @@ body.sidebar-open .sidebar-backdrop,
   }
 
   .learning-tools-panel:not([hidden]) {
-    padding: 12px 10px 104px 10px !important;
+    padding: 12px 10px 24px 10px !important;
     gap: 12px !important;
+    scroll-padding-bottom: 140px !important;
   }
 
   .timetable-panel:not([hidden]) {
-    padding: 12px 10px 104px 10px !important;
+    padding: 12px 10px 24px 10px !important;
     gap: 12px !important;
+    scroll-padding-bottom: 140px !important;
+  }
+
+  .learning-tools-panel button,
+  .learning-tools-panel .btn,
+  .learning-tools-panel a,
+  .learning-tools-panel article,
+  .learning-tools-panel details,
+  .timetable-panel button,
+  .timetable-panel .btn {
+    scroll-margin-bottom: 140px !important;
+  }
+
+  .learning-tools-panel:not([hidden])::after,
+  .timetable-panel:not([hidden])::after {
+    width: 100%;
+    height: 140px;
+    flex: 0 0 140px;
+    min-height: 140px;
   }
 
   .planner-task-grid {

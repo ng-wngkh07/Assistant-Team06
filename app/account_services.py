@@ -484,7 +484,16 @@ def make_material_manager():
                             (material_id, json.dumps(self._materials[material_id], ensure_ascii=False)),
                         )
                     if material_id:
-                        self._ensure_material_indexed(db, material_id, record=_record)
+                        indexed_cnt = self._ensure_material_indexed(db, material_id, record=_record)
+                        if indexed_cnt > 0:
+                            target_rec = _record if _record is not None else self._materials.get(material_id)
+                            if isinstance(target_rec, dict) and target_rec.get("chunks_indexed", 0) != indexed_cnt:
+                                target_rec["chunks_indexed"] = indexed_cnt
+                                target_rec["status"] = "indexed"
+                                db.execute(
+                                    "INSERT OR REPLACE INTO records(id, content) VALUES(?, ?)",
+                                    (material_id, json.dumps(target_rec, ensure_ascii=False)),
+                                )
 
             # 3. ONLY AFTER SUCCESSFUL COMMIT: update in-memory caches and aliases (no recursive super call)
             if hasattr(self._raw_files, "_mem_cache"):
@@ -509,7 +518,14 @@ def make_material_manager():
                             "INSERT OR REPLACE INTO records(id, content) VALUES(?, ?)",
                             (mid, json.dumps(record, ensure_ascii=False)),
                         )
-                        self._ensure_material_indexed(db, mid, record=record)
+                        indexed_cnt = self._ensure_material_indexed(db, mid, record=record)
+                        if indexed_cnt > 0 and record.get("chunks_indexed", 0) != indexed_cnt:
+                            record["chunks_indexed"] = indexed_cnt
+                            record["status"] = "indexed"
+                            db.execute(
+                                "INSERT OR REPLACE INTO records(id, content) VALUES(?, ?)",
+                                (mid, json.dumps(record, ensure_ascii=False)),
+                            )
             with self._lock:
                 self._materials[mid] = record
             return record
@@ -550,21 +566,22 @@ def make_material_manager():
             db: sqlite3.Connection,
             material_id: str,
             record: Optional[Dict[str, Any]] = None,
-        ) -> None:
+        ) -> int:
             """Ensure pages of a private material are chunked and indexed in private_chunks and FTS5."""
             if not material_id:
-                return
-            existing = db.execute(
-                "SELECT 1 FROM private_chunks WHERE material_id = ? LIMIT 1",
-                (material_id,)
+                return 0
+            existing_row = db.execute(
+                "SELECT COUNT(*) FROM private_chunks WHERE material_id = ?",
+                (material_id,),
             ).fetchone()
-            if existing:
-                return
+            existing_cnt = int(existing_row[0]) if existing_row else 0
+            if existing_cnt > 0:
+                return existing_cnt
 
             if record is None:
                 row = db.execute("SELECT content FROM records WHERE id = ?", (material_id,)).fetchone()
                 if not row:
-                    return
+                    return 0
                 record = json.loads(row[0])
 
             f_row = db.execute("SELECT file_hash FROM files WHERE key = ?", (material_id,)).fetchone()
@@ -585,6 +602,7 @@ def make_material_manager():
             filename = record.get("filename", "")
             clean_title = record.get("clean_title", filename)
 
+            inserted_cnt = 0
             with atomic_transaction(db):
                 db.execute("DELETE FROM private_chunks WHERE material_id = ?", (material_id,))
                 for p in pages:
@@ -609,6 +627,8 @@ def make_material_manager():
                                 now,
                             ),
                         )
+                        inserted_cnt += 1
+            return inserted_cnt
 
         def search_private(
             self,
@@ -616,6 +636,7 @@ def make_material_manager():
             query: str,
             page_num: Optional[int] = None,
             top_k: int = 8,
+            embed_model: Optional[str] = None,
         ) -> List[Dict[str, Any]]:
             """Retrieve relevant chunks from account-private document using FTS5 and sequential fallback."""
             if not material_id:
@@ -730,6 +751,10 @@ def make_material_manager():
                             })
                             if len(results) >= top_k:
                                 break
+
+                if results and query and embed_model:
+                    from app.study_materials import StudyMaterialManager
+                    StudyMaterialManager.score_private_semantic(results, query, embed_model)
 
                 return results
 

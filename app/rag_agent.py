@@ -4053,11 +4053,13 @@ class PsychologyAgent:
             from app import server as _srv
             target_page = source_page[1] if source_page else None
             priv_k = max(retrieval_top_k, 20)
+            priv_kwargs = {"embed_model": embed_model} if _accepts_params(_srv.study_material_manager.search_private, "embed_model") else {}
             retrieved_chunks = _srv.study_material_manager.search_private(
                 material_id=material_id,
                 query=search_query,
                 page_num=target_page,
                 top_k=priv_k,
+                **priv_kwargs,
             )
             if (
                 not has_exact_calc_source(calc_intent.topic, retrieved_chunks, query=resolved_query)
@@ -4075,6 +4077,7 @@ class PsychologyAgent:
                     query=calc_intent.retrieval_query,
                     page_num=target_page,
                     top_k=priv_k,
+                    **priv_kwargs,
                 )
                 if extra_priv:
                     retrieved_chunks = self._merge_calc_chunks(retrieved_chunks, extra_priv)
@@ -4964,11 +4967,13 @@ class PsychologyAgent:
                 else:
                     from app import server as _srv
                     target_page = source_page[1] if source_page else None
+                    priv_kwargs = {"embed_model": embed_model} if _accepts_params(_srv.study_material_manager.search_private, "embed_model") else {}
                     retrieved_chunks = _srv.study_material_manager.search_private(
                         material_id=material_id,
                         query=search_query,
                         page_num=target_page,
                         top_k=retrieval_top_k,
+                        **priv_kwargs,
                     )
                     topic_routing_snapshot = None
             elif source_page:
@@ -5222,7 +5227,7 @@ class PsychologyAgent:
                 re.I,
             ))
             if not generic_page_request:
-                if weak_keyword_evidence(search_query, retrieved_chunks):
+                if weak_keyword_evidence(search_query, retrieved_chunks, attachment_filename=attachment_filename):
                     if embed_model and hasattr(self.searcher, "score_page_chunks") and callable(getattr(self.searcher, "score_page_chunks")):
                         self.searcher.score_page_chunks(
                             retrieved_chunks,
@@ -5231,7 +5236,7 @@ class PsychologyAgent:
                             source_page[1],
                             embed_model=embed_model,
                         )
-                if not has_relevant_evidence(search_query, retrieved_chunks):
+                if not has_relevant_evidence(search_query, retrieved_chunks, attachment_filename=attachment_filename):
                     retrieval_reason = "page_scope_too_narrow"
                     retrieved_chunks = []
         elif compare_concepts:
@@ -5250,10 +5255,10 @@ class PsychologyAgent:
         elif is_attached_doc_query:
             # Document-grounded query for an attached document: document chunks are authoritative
             retrieval_reason = None
-        elif detect_partial_evidence(query, retrieved_chunks) and weak_keyword_evidence(search_query, retrieved_chunks):
+        elif detect_partial_evidence(query, retrieved_chunks) and weak_keyword_evidence(search_query, retrieved_chunks, attachment_filename=attachment_filename):
             retrieval_reason = "partial_evidence"
             retrieved_chunks = []
-        elif not has_relevant_evidence(search_query, retrieved_chunks):
+        elif not has_relevant_evidence(search_query, retrieved_chunks, attachment_filename=attachment_filename):
             retrieval_reason = "low_relevance"
             retrieved_chunks = []
 

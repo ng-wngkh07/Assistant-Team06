@@ -1728,21 +1728,33 @@ class LearningService:
         self,
         topic: str,
         count: int = 5,
+        difficulty: str = "medium",
         model: Optional[str] = None,
         material_manager: Any = None,
     ) -> dict[str, Any]:
         """Generate quote-verified flashcards from matching course materials for any topic."""
+        diff_norm = str(difficulty or "medium").strip().lower()
+        if diff_norm not in {"easy", "medium", "hard"}:
+            diff_norm = "medium"
         passage_limit = max(8, min(16, max(1, int(count or 5)) * 2))
-        selected_passages = self._select_topic_passages(topic, limit=passage_limit)
+        select_kwargs: dict[str, Any] = {"limit": passage_limit}
+        if "difficulty" in inspect.signature(self._select_topic_passages).parameters:
+            select_kwargs["difficulty"] = diff_norm
+        selected_passages = self._select_topic_passages(topic, **select_kwargs)
         if material_manager is None:
             from app.study_materials import study_material_manager
             material_manager = study_material_manager
+        flash_kwargs: dict[str, Any] = {
+            "filename": f"Chủ đề: {topic}",
+            "clean_title": topic,
+            "count": count,
+            "model": model or DEFAULT_CHAT_MODEL,
+        }
+        if "difficulty" in inspect.signature(material_manager.generate_flashcards_from_passages).parameters:
+            flash_kwargs["difficulty"] = diff_norm
         record = material_manager.generate_flashcards_from_passages(
             selected_passages,
-            filename=f"Chủ đề: {topic}",
-            clean_title=topic,
-            count=count,
-            model=model or DEFAULT_CHAT_MODEL,
+            **flash_kwargs,
         )
         page_to_docs: dict[int, list[dict[str, Any]]] = {}
         pages_preview = []
@@ -1802,6 +1814,7 @@ class LearningService:
             **record,
             "topic": topic,
             "clean_title": topic,
+            "difficulty": diff_norm,
             "flashcards": cards,
             "pages": pages_preview,
         }
