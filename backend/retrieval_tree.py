@@ -1097,7 +1097,25 @@ def _validate_sidecar_connection(
         expected_fp = json.loads(stored_fp)
     except (TypeError, ValueError):
         return "source_binding_invalid", meta
-    if _normalize_fp(current_fp) != _normalize_fp(expected_fp):
+    if not stored_src_path.is_absolute():
+        # Portable sidecar binding: verify exact DB byte size, SQLite header change_counter,
+        # and absence of uncheckpointed WAL without failing on copy/unzip inode/mtime/path changes.
+        norm_cur = _normalize_fp(current_fp)
+        norm_exp = _normalize_fp(expected_fp)
+        cur_ok = (
+            len(norm_cur) >= 4
+            and len(norm_exp) >= 4
+            and isinstance(norm_cur[1], list)
+            and isinstance(norm_exp[1], list)
+            and len(norm_cur[1]) >= 2
+            and len(norm_exp[1]) >= 2
+            and norm_cur[1][1] == norm_exp[1][1]  # st_size
+            and norm_cur[2] == norm_exp[2]        # wal_stat
+            and norm_cur[3] == norm_exp[3]        # SQLite change_counter
+        )
+        if not cur_ok:
+            return "source_db_modified", meta
+    elif _normalize_fp(current_fp) != _normalize_fp(expected_fp):
         return "source_db_modified", meta
 
     return None, meta
