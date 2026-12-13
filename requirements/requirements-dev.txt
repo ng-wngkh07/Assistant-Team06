@@ -1,0 +1,5 @@
+# Shared feature-test environment for macOS and Windows, Python 3.12.
+-r ../requirements.txt
+httpx>=0.27,<1
+pytest>=8,<10
+opentelemetry-api>=1.45.2,<2

@@ -1,5 +1,5 @@
 # Web runtime, Python 3.12. Tested versions are fixed by the shared constraints.
--c constraints-web-py312.txt
+-c requirements/constraints-web-py312.txt
 pymupdf>=1.24.3,<2
 fastapi>=0.110.1,<1
 pydantic>=2,<3

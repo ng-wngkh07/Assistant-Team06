@@ -49,7 +49,7 @@ print(str(py_bin))
 
 CODE_DIR="${RESOLVED_PATHS%%$'\n'*}"
 PY_BIN="${RESOLVED_PATHS#*$'\n'}"
-CONTROLLER="$CODE_DIR/scripts/backend_service.py"
+CONTROLLER="$CODE_DIR/scripts/ops/backend_service.py"
 
 if [[ ! -f "$CONTROLLER" ]]; then
   echo "ERROR: Controller script not found at $CONTROLLER" >&2
