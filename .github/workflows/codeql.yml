@@ -91,7 +91,7 @@ jobs:
     - name: Build Apple Vision OCR helper
       if: matrix.language == 'swift'
       shell: bash
-      run: swiftc scripts/apple_vision_ocr.swift -o "$RUNNER_TEMP/apple_vision_ocr"
+      run: swiftc scripts/ops/apple_vision_ocr.swift -o "$RUNNER_TEMP/apple_vision_ocr"
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@v4
