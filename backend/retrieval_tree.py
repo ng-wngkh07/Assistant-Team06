@@ -1081,7 +1081,15 @@ def _validate_sidecar_connection(
     stored_fp = meta.get("source_db_fingerprint")
     if not stored_src or not stored_fp:
         return "source_binding_missing", meta
-    if unicodedata.normalize("NFC", str(Path(stored_src).resolve())) != unicodedata.normalize("NFC", str(src_p)):
+    stored_src_path = Path(stored_src)
+    if not stored_src_path.is_absolute():
+        db_row = conn.execute("PRAGMA database_list").fetchone()
+        tree_file = db_row[2] if db_row and len(db_row) > 2 else ""
+        base_dir = Path(tree_file).resolve().parent if tree_file else src_p.parent
+        resolved_stored_src = (base_dir / stored_src_path).resolve()
+    else:
+        resolved_stored_src = stored_src_path.resolve()
+    if unicodedata.normalize("NFC", str(resolved_stored_src)) != unicodedata.normalize("NFC", str(src_p)):
         return "source_path_mismatch", meta
 
     current_fp = get_source_binding_fingerprint(src_p)
