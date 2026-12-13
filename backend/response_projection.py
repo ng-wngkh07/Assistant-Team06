@@ -133,7 +133,9 @@ def sanitize_error_detail(detail: Any, fallback: str = _DEFAULT_ERROR_MESSAGE) -
 
 
 def project_chat_payload(payload: Any) -> Any:
-    """Apply public API boundary projection and error sanitization to a chat payload."""
+    """Apply public API boundary projection, citation firewall, and error sanitization to a chat payload."""
+    from backend.private_enrichment import apply_citation_firewall
+
     projected = project_public_response(payload)
     if not isinstance(projected, dict):
         return projected
@@ -142,7 +144,10 @@ def project_chat_payload(payload: Any) -> Any:
             projected[key] = sanitize_error_detail(projected[key])
     if projected.get("type") == "error" and isinstance(projected.get("content"), str) and projected["content"].strip():
         projected["content"] = sanitize_error_detail(projected["content"])
-    return projected
+    return apply_citation_firewall(
+        projected,
+        used_private_enrichment=bool(projected.get("private_enrichment_used")),
+    )
 
 
 def is_degraded_runtime_error(exc: Exception) -> bool:
