@@ -8,46 +8,25 @@
 !/CONTRIBUTING.md
 !/LICENSE
 !/LICENSE.*
-!/requirements.txt
-!/requirements-dev.txt
-!/requirements-mlx.txt
-!/constraints-web-py312.txt
-!/constraints-mlx-py313.txt
-!/README_MAC.md
-!/run.py
-!/start_app.command
-!/Start Study Agent.command
-!/Start Study Agent.bat
-!/README_WINDOWS.md
 !/CHANGELOG.md
 !/SECURITY.md
-
-!/DEFINITION_OF_DONE.md
-!/AGENT.md
-!/requirements-windows.txt
-!/setup_windows.ps1
-!/start_windows.ps1
-!/app/
-!/static/
-!/ui/
+!/requirements.txt
+!/requirements/
+!/run.py
+!/backend/
+!/frontend/
 !/scripts/
 !/launchers/
-!/resources/
+!/samples/
 !/docs/
-!/corpus/
 !/data/
 !/.env.example
 
 # Public product documentation; personal operational records remain local.
 /docs/*
 !/docs/*.md
-
-# Source metadata only; original documents and large artifacts remain private.
-/corpus/**
-!/corpus/**/
-!/corpus/**/*.md
-!/corpus/**/*.json
-!/corpus/**/*.jsonl
+!/docs/setup/
+!/docs/governance/
 
 # Private sources, databases, vectors, models and personal data.
 /src/
@@ -90,23 +69,28 @@ Thumbs.db
 *.safetensors
 *.gguf
 
-# Internal planning exports stay local.
+# Local submission deliverables, reports, evaluation suites, and tests stay local.
+/deliverables/
 /output/
+/evaluation/
+/eval/
+/tests/
+/pytest.ini
+/pytest.windows.ini
+/test_windows.ps1
 /review_packets/
 /data/runtime/app-audit-20261024/review_packets/
 *_scorecard*
 *_comparison*
 *_eval_report*
-/app/account_summary.py
+/backend/account_summary.py
 USER_DATA_SUMMARY.md
 tmp_verify_*
 
-# Windows installer manifest and helpers are shared; installers stay on each machine.
-!/requirements-windows-tools.json
 # One-off local trials and personal review or monitoring tasks stay local.
-/scripts/curate_v9_release.py
-/scripts/monitor_operations_smoke.py
-/scripts/codex_review_broad_answers.py
+/scripts/**/curate_*.py
+/scripts/**/monitor_operations_smoke.py
+/scripts/**/codex_review_broad_answers.py
 
 # Share only the project rule; personal agent settings stay local.
 !/.agents/
@@ -115,12 +99,3 @@ tmp_verify_*
 /.agents/rules/*
 !/.agents/rules/study-agent.md
 /lab02/
-# Keep local tests, evaluation suites, and runner scripts out of public Git.
-/tests/
-/eval/
-/pytest.ini
-/pytest.windows.ini
-/test_windows.ps1
-
-# Calendar/timetable screenshot samples
-!/calendar_src/

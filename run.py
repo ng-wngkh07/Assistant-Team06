@@ -4,12 +4,12 @@ import argparse
 from pathlib import Path
 import uvicorn
 
-from app.config import SERVER_HOST, SERVER_PORT, DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL
-from app.indexer import KnowledgeIndexer
-from app.searcher import HybridSearcher
-from app.rag_agent import PsychologyAgent
-from app.ollama_client import OllamaClient
-from app.trained_client import TrainedModelClient
+from backend.config import SERVER_HOST, SERVER_PORT, DEFAULT_CHAT_MODEL, DEFAULT_EMBED_MODEL
+from backend.indexer import KnowledgeIndexer
+from backend.searcher import HybridSearcher
+from backend.rag_agent import PsychologyAgent
+from backend.ollama_client import OllamaClient
+from backend.trained_client import TrainedModelClient
 
 def cmd_index(args):
     """Run PDF indexing CLI."""
@@ -62,7 +62,7 @@ def cmd_embed(args):
     print("=" * 60)
 
     if sys.platform == "darwin":
-        from app.native_embedding import NativeEmbeddingClient
+        from backend.native_embedding import NativeEmbeddingClient
         if args.embed_model not in {"bge-m3", "bge-m3-mlx-fp16", "bge-m3-mlx", "native-bge"}:
             raise ValueError("macOS chỉ hỗ trợ embedding BGE-M3 qua MLX cục bộ")
         if not NativeEmbeddingClient.available():
@@ -96,8 +96,8 @@ def cmd_status(args):
     print("📚 TRẠNG THÁI HỆ THỐNG HỌC TẬP CỤC BỘ")
     print("=" * 60)
     if sys.platform == "darwin":
-        from app.native_embedding import NativeEmbeddingClient
-        from app.native_vision import NativeVisionClient
+        from backend.native_embedding import NativeEmbeddingClient
+        from backend.native_vision import NativeVisionClient
         print(f"• QA MLX {DEFAULT_CHAT_MODEL}: {'🟢 sẵn sàng' if TrainedModelClient.available(DEFAULT_CHAT_MODEL) else '🔴 chưa sẵn sàng'}")
         print(f"• Thị giác MLX: {'🟢 sẵn sàng' if NativeVisionClient.available() else '🔴 chưa sẵn sàng'}")
         print(f"• Embedding MLX BGE-M3: {'🟢 sẵn sàng' if NativeEmbeddingClient.available() else '🔴 chưa sẵn sàng'}")
@@ -153,18 +153,18 @@ def cmd_serve(args):
     print(f"🚀 KHỞI ĐỘNG MÁY CHỦ WEB NỘI BỘ TẠI http://{args.host}:{args.port}")
     print("   Giao diện tiếng Việt • Chạy 100% Cục bộ & Miễn phí")
     print("=" * 60)
-    reload_options = {"reload_dirs": [str(Path(__file__).resolve().parent / "app")]} if args.reload else {}
-    uvicorn.run("app.server:app", host=args.host, port=args.port, reload=args.reload, **reload_options)
+    reload_options = {"reload_dirs": [str(Path(__file__).resolve().parent / "backend")]} if args.reload else {}
+    uvicorn.run("backend.server:app", host=args.host, port=args.port, reload=args.reload, **reload_options)
 
 def cmd_prepare_train(args):
-    from app.training_data import prepare
-    from app.config import DB_PATH, BASE_DIR
+    from backend.training_data import prepare
+    from backend.config import DB_PATH, BASE_DIR
     summary = prepare(DB_PATH, args.output or BASE_DIR / "data" / "training" / "v1", args.pairs_per_book, args.limit_books, args.teacher_model, args.only_file, args.cross_book)
     print(summary)
 
 def cmd_train(args):
-    from app.fine_tune import train
-    from app.config import BASE_DIR
+    from backend.fine_tune import train
+    from backend.config import BASE_DIR
     model_dir = getattr(args, "model_dir", None)
     train(
         data_dir=args.data or BASE_DIR / "data" / "training" / "v1",
@@ -177,8 +177,8 @@ def cmd_train(args):
     )
 
 def cmd_audit_train(args):
-    from app.training_audit import audit
-    from app.config import BASE_DIR
+    from backend.training_audit import audit
+    from backend.config import BASE_DIR
     print(audit(args.data or BASE_DIR / "data" / "training" / "v1", args.model))
 
 def main():
@@ -245,7 +245,7 @@ def main():
         parser.error("Các lệnh huấn luyện/chọn dataset MLX dành cho máy Mac của người phụ trách. Windows dùng serve/query và kiểm thử tính năng.")
     if args.command == "train-plan":
         import json
-        from app.training_profiles import build_training_plan
+        from backend.training_profiles import build_training_plan
         try:
             plan = build_training_plan(args.model_dir, args.data, args.adapter_dir, args.profile)
         except ValueError as exc:

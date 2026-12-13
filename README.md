@@ -1,6 +1,17 @@
 # Study Agent
 
-Study Agent is a source-grounded learning web application. Learners ask questions, open cited source passages and originals, generate practice sets and flashcards, extract exercises, and plan study schedules. The browser interface is also labelled **ARYM — Adaptive Revision Yields Mastery**. One FastAPI backend in `app/` serves the primary interface in `static/`.
+Study Agent is a source-grounded learning web application. Learners ask questions, open cited source passages and originals, generate practice sets and flashcards, extract exercises, and plan study schedules. The browser interface is also labelled **ARYM — Adaptive Revision Yields Mastery**. One FastAPI backend in `backend/` serves the primary interface in `frontend/`.
+
+## Project Structure
+
+- `backend/` — FastAPI server, RAG/search pipeline, Q&A, practice/flashcards, study materials, timetable vision/planner, accounts, and local MLX/Ollama runtimes.
+- `frontend/` — Primary web UI (HTML, CSS, JavaScript).
+- `scripts/` — Separated by role: `scripts/ops/` (dev launcher, service/backup/history checks), `scripts/data/` (corpus ingestion, retrieval tree, migrations), `scripts/evaluation/` (offline evaluation & readiness audits).
+- `launchers/` — Platform quick-start scripts grouped under `launchers/macos/` and `launchers/windows/`.
+- `requirements/` — Platform/dev/MLX requirement and constraint files (primary `requirements.txt` and `run.py` stay at root).
+- `samples/` — Public sample assets (`samples/timetables/`).
+- `docs/` — Technical documentation (`docs/setup/`, `docs/governance/`, and architecture/testing guides).
+- Local-only ignored directories: `evaluation/` (benchmarks & latency/human-vs-AI evaluation suites), `tests/` (`tests/backend/`, `tests/frontend/`), `deliverables/` (reports & slides), `src/` (source documents), and `data/` (local databases & model weights).
 
 ## Use the live website (no installation needed)
 
@@ -46,12 +57,12 @@ cd Assistant-Team06
 
 # 1. Web backend environment (Python 3.12)
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pip install -r requirements/requirements-dev.txt
 .venv/bin/python -m pip check
 
 # 2. Native MLX model worker environment (Python 3.13)
 python3.13 -m venv .train-venv
-.train-venv/bin/python -m pip install -r requirements-mlx.txt
+.train-venv/bin/python -m pip install -r requirements/requirements-mlx.txt
 .train-venv/bin/python -m pip check
 
 # 3. Download pinned local Qwen3.5 9B 4-bit (~5.95 GB) and BGE-M3 (~1.14 GB) weights
@@ -60,11 +71,11 @@ python3.13 -m venv .train-venv
 
 # 4. Configure source/data paths, verify readiness, and launch
 cp .env.example .env
-.venv/bin/python scripts/dev.py check --profile local --require-model
-.venv/bin/python scripts/dev.py serve --profile local --open-browser
+.venv/bin/python scripts/ops/dev.py check --profile local --require-model
+.venv/bin/python scripts/ops/dev.py serve --profile local --open-browser
 ```
 
-You can also start a local macOS session with `Start Study Agent.command`, or run a detached background service using [scripts/backend_service.py](scripts/backend_service.py) and the reusable templates in [launchers/macos/backend-quick-start/](launchers/macos/backend-quick-start/README.md). See [macOS setup](README_MAC.md) for optional Apple Vision/Tesseract OCR setup and troubleshooting.
+You can also start a local macOS session with `launchers/macos/Start Study Agent.command`, or run a detached background service using [scripts/ops/backend_service.py](scripts/ops/backend_service.py) and the reusable templates in [launchers/macos/backend-quick-start/](launchers/macos/backend-quick-start/README.md). See [macOS setup](docs/setup/README_MAC.md) for optional Apple Vision/Tesseract OCR setup and troubleshooting.
 
 ### Option B: Full local setup on Windows 10/11 (Local Ollama)
 
@@ -74,11 +85,11 @@ Requires Windows 10/11 64-bit PowerShell and Git (or the [main ZIP](https://gith
 git clone https://github.com/ng-wngkh07/Assistant-Team06.git
 cd Assistant-Team06
 
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Profile local
+powershell -NoProfile -ExecutionPolicy Bypass -File .\launchers\windows\setup_windows.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\launchers\windows\start_windows.ps1 -Profile local
 ```
 
-Open **http://127.0.0.1:8000** (or launch later with `Start Study Agent.bat`). See [Windows setup](README_WINDOWS.md) for environment customization and troubleshooting.
+Open **http://127.0.0.1:8000** (or launch later with `launchers\windows\Start Study Agent.bat`). See [Windows setup](docs/setup/README_WINDOWS.md) for environment customization and troubleshooting.
 
 ### Option C: Quick search-only demo (no model download)
 
@@ -90,19 +101,19 @@ Run the web interface and SQLite FTS5 keyword search over the public synthetic d
   cd Assistant-Team06
   python3.12 -m venv .venv
   .venv/bin/python -m pip install -r requirements.txt
-  .venv/bin/python scripts/dev.py serve --profile demo --open-browser
+  .venv/bin/python scripts/ops/dev.py serve --profile demo --open-browser
   ```
 - **Windows:**
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_windows.ps1 -DemoOnly
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1 -Profile demo
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\launchers\windows\setup_windows.ps1 -DemoOnly
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\launchers\windows\start_windows.ps1 -Profile demo
   ```
 
 Open **http://127.0.0.1:8000**. Stop any local foreground server with `Ctrl+C`.
 
 ## Sources, accounts & self-hosting online
 
-- **Library & storage configuration:** By default, `--profile local` uses configured `AGENT_SRC_DIR` (`src`) and `AGENT_DATA_DIR` (`data`) from `.env` or environment variables (see [.env.example](.env.example) and [configuration](docs/configuration.md)). Missing/empty shared libraries report honestly without seeding sample data. Operators with a verified knowledge pack archive can import it explicitly via `python scripts/dev.py --install-pack --profile local` with `KNOWLEDGE_PACK_PATH` and `KNOWLEDGE_PACK_SHA256` ([knowledge packs](docs/knowledge-packs.md)).
+- **Library & storage configuration:** By default, `--profile local` uses configured `AGENT_SRC_DIR` (`src`) and `AGENT_DATA_DIR` (`data`) from `.env` or environment variables (see [.env.example](.env.example) and [configuration](docs/configuration.md)). Missing/empty shared libraries report honestly without seeding sample data. Operators with a verified knowledge pack archive can import it explicitly via `python scripts/ops/dev.py --install-pack --profile local` with `KNOWLEDGE_PACK_PATH` and `KNOWLEDGE_PACK_SHA256` ([knowledge packs](docs/knowledge-packs.md)).
 - **Shared vs. private uploads:** Local guest mode can optionally save uploads into shared `AGENT_SRC_DIR`; signed-in uploads remain in durable account-isolated storage (`STUDY_ACCOUNTS_DIR`) and are never promoted into shared retrieval or model training automatically ([usage](docs/usage.md), [persistence](docs/service-persistence.md)).
 - **Auto-watch for new local files:** Export `STUDY_SRC_AUTO_WATCH=1` before launch to detect settled new files in `AGENT_SRC_DIR` incrementally (off by default); changed or missing indexed files stay excluded until reviewed/re-indexed.
 - **Publishing your own local backend over HTTPS:** Keep the backend bound to `127.0.0.1:8000` with `STUDY_ACCOUNTS_REQUIRED=1`, `STUDY_ALLOW_REGISTRATION=0`, `STUDY_SECURE_COOKIES=1`, and `FORWARDED_ALLOW_IPS=127.0.0.1,::1`, then expose a single HTTPS origin using Cloudflare Quick Tunnel (`*.trycloudflare.com`), Tailscale Funnel (`*.ts.net`), or DuckDNS + Caddy TLS. Follow [deployment](docs/deployment.md) and the [native host runbook](docs/native-host-pilot.md) before sharing your own link.
@@ -111,9 +122,9 @@ Open **http://127.0.0.1:8000**. Stop any local foreground server with `Ctrl+C`.
 
 Apple Silicon uses pinned local **Qwen3.5 9B 4-bit through MLX** and native BGE-M3 with an 8192-token operational context. Windows uses local Ollama. Model execution stays on the backend host, with no external model API or automatic cloud fallback.
 
-The selected base currently has **no accepted active adapter**; sequential single-function adapters remain unactivated (`HOLD`) in `qa-9b.json`, `practice-9b.json`, and `planner-9b.json` until passing paired quality, safety, and latency acceptance gates. Adding or indexing documents updates retrieval only, not model weights. Operators can audit adapter readiness read-only with `python scripts/audit_adapter_readiness.py --root . --strict` and inspect corpus/model health with `python scripts/dev.py check --profile local`. See [model selection](docs/model-selection.md), [local performance](docs/local-performance.md), and [RAG and LoRA requirements](docs/lora-architecture.md).
+The selected base currently has **no accepted active adapter**; sequential single-function adapters remain unactivated (`HOLD`) in `qa-9b.json`, `practice-9b.json`, and `planner-9b.json` until passing paired quality, safety, and latency acceptance gates. Adding or indexing documents updates retrieval only, not model weights. Operators can audit adapter readiness read-only with `python scripts/evaluation/audit_adapter_readiness.py --root . --strict` and inspect corpus/model health with `python scripts/ops/dev.py check --profile local`. See [model selection](docs/model-selection.md), [local performance](docs/local-performance.md), and [RAG and LoRA requirements](docs/lora-architecture.md).
 
-The account/persistence and request-admission layer targets a ~20-user single-host pilot with per-account `dialogue.lock` isolation, bounded FIFO inference queueing (`acquire_inference`), sliding-window rate limits, early body caps, HTTP/HTTPS security headers, per-account upload quotas, and `/api/health` readiness probes. Full production release checks are tracked independently in [Definition of Done](DEFINITION_OF_DONE.md).
+The account/persistence and request-admission layer targets a ~20-user single-host pilot with per-account `dialogue.lock` isolation, bounded FIFO inference queueing (`acquire_inference`), sliding-window rate limits, early body caps, HTTP/HTTPS security headers, per-account upload quotas, and `/api/health` readiness probes. Full production release checks are tracked independently in [Definition of Done](docs/governance/DEFINITION_OF_DONE.md).
 
 ## Documentation and contributions
 
