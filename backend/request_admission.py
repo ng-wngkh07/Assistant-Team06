@@ -16,6 +16,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 MAX_POST_BODY_BYTES = 128 * 1024  # 128 KiB limit for chat and learning endpoints
 MAX_API_MUTATION_BODY_BYTES = 256 * 1024  # 256 KiB limit for all other API mutation endpoints
+MAX_DATAFLOW_EXTRACT_BODY_BYTES = 36 * 1024 * 1024  # 36 MiB limit for base64 PDF/OCR bridge uploads
+MAX_DATAFLOW_ENRICHMENT_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB limit for DataFlow private enrichment payloads
 MAX_UPLOAD_BODY_BYTES = 140 * 1024 * 1024  # 140 MiB limit for encoded 100 MB upload envelope
 
 CHAT_BODY_LIMIT_DETAIL = "Dung lượng yêu cầu vượt quá giới hạn 128 KiB."
@@ -33,6 +35,14 @@ _API_MUTATION_POLICY = BodyLimitPolicy(
     max_bytes=MAX_API_MUTATION_BODY_BYTES,
     detail=f"Kích thước dữ liệu gửi lên vượt quá giới hạn cho phép ({MAX_API_MUTATION_BODY_BYTES // 1024} KiB).",
 )
+_DATAFLOW_EXTRACT_POLICY = BodyLimitPolicy(
+    max_bytes=MAX_DATAFLOW_EXTRACT_BODY_BYTES,
+    detail="Dung lượng yêu cầu trích xuất PDF/OCR DataFlow vượt quá giới hạn 36 MiB.",
+)
+_DATAFLOW_ENRICHMENT_POLICY = BodyLimitPolicy(
+    max_bytes=MAX_DATAFLOW_ENRICHMENT_BODY_BYTES,
+    detail="Dung lượng dữ liệu nạp tri thức riêng tư DataFlow vượt quá giới hạn 2 MiB.",
+)
 _UPLOAD_POLICY = BodyLimitPolicy(max_bytes=MAX_UPLOAD_BODY_BYTES, detail=UPLOAD_BODY_LIMIT_DETAIL)
 RATE_LIMIT_DETAIL = "Quá nhiều yêu cầu trong thời gian ngắn. Vui lòng chờ giây lát rồi thử lại."
 
@@ -44,6 +54,10 @@ def resolve_body_limit(method: str, path: str) -> BodyLimitPolicy | None:
     normalized = path.rstrip("/") or "/"
     if normalized in ("/api/materials/upload", "/api/timetable/extract"):
         return _UPLOAD_POLICY
+    if normalized == "/api/dataflow/extract-document":
+        return _DATAFLOW_EXTRACT_POLICY
+    if normalized == "/api/dataflow/private-enrichment":
+        return _DATAFLOW_ENRICHMENT_POLICY
     if path.startswith("/api/chat") or path.startswith("/api/learning"):
         return _CHAT_POLICY
     if path.startswith("/api/"):

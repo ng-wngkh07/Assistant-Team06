@@ -4,6 +4,9 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 
 ## Unreleased
 
+### Fixed
+- Private DataFlow answers use plain text without public citation requirements. Private search ranks stronger FTS5 matches first and preserves the citation firewall.
+
 ### Added
 - Document Q&A calculates sample means when the selected source provides a verified definition and cites the passage used for the calculation.
 - Document Q&A can calculate taxi witness probabilities using the cited Bayesian rule, explicit priors and per-color witness accuracy. Ambiguous testimony prompts a clarification.

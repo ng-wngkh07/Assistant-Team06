@@ -96,6 +96,14 @@ def loopback(request):
     return local and request.url.hostname in {'127.0.0.1', 'localhost', '::1', 'testserver'}
 
 
+def _is_direct_loopback(request):
+    return (
+        loopback(request)
+        and not request.headers.get('x-forwarded-for')
+        and not request.headers.get('x-forwarded-host')
+    )
+
+
 class AccountMiddleware:
     def __init__(self, app):
         self.app = app
@@ -113,7 +121,12 @@ class AccountMiddleware:
         public = path in {'/api/account/status', '/api/account/login', '/api/account/register', '/api/health'}
         async def reject(status, detail):
             await JSONResponse({'detail': detail}, status_code=status, headers={'Cache-Control': 'no-store'})(scope, receive, send)
-        if is_api and must_login and not user and not public:
+        if path.startswith('/api/dataflow/'):
+            if not _is_direct_loopback(request):
+                return await reject(403, 'Cầu nối DataFlow chỉ cho phép truy cập cục bộ (loopback).')
+            if must_login and not user and request.headers.get('x-study-request') != '1':
+                return await reject(401, 'Vui lòng đăng nhập để sử dụng tài khoản của bạn.')
+        elif is_api and must_login and not user and not public:
             return await reject(401, 'Vui lòng đăng nhập để sử dụng tài khoản của bạn.')
         if is_api and request.method not in {'GET', 'HEAD', 'OPTIONS'}:
             origin = request.headers.get('origin')

@@ -489,6 +489,10 @@ from backend.routes.session_routes import (
     summarize_session,
 )
 
+from backend.routes.dataflow_bridge_routes import (
+    router as _dataflow_bridge_router,
+)
+
 for _subrouter in (
     _learning_router,
     _material_router,
@@ -496,6 +500,7 @@ for _subrouter in (
     _ocr_router,
     _timetable_router,
     _session_router,
+    _dataflow_bridge_router,
 ):
     app.router.routes.extend(_subrouter.routes)
 if hasattr(app.router, "_mark_routes_changed"):
