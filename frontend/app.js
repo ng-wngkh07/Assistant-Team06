@@ -2065,6 +2065,14 @@ document.addEventListener("DOMContentLoaded", () => {
                     } else if (w.auto_ocr) {
                         parts.push("OCR tự động: Bật");
                     }
+                    const tree = w.tree;
+                    if (tree?.status === "ready") {
+                        parts.push(`Cây chủ đề: ${tree.classified_documents}/${tree.doc_count} đã phân loại`);
+                        if (tree.unclassified_documents) parts.push(`Chưa phân loại: ${tree.unclassified_documents}`);
+                    } else if (tree) {
+                        parts.push(tree.status === "error" ? "Lỗi cập nhật cây · sẽ thử lại"
+                            : tree.status === "building" ? "Đang dựng cây chủ đề" : "Chờ cập nhật cây");
+                    }
                     if (w.pending_count) parts.push(`Chờ: ${w.pending_count}`);
                     if (w.indexed_count) parts.push(`Đã đồng bộ: ${w.indexed_count}`);
                     if (w.ocr_running_count) parts.push(`Đang chạy OCR: ${w.ocr_running_count}`);
@@ -2233,9 +2241,22 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const fetchModels = fetchOllamaModels;
 
+    const kbTopicFilter = document.getElementById("kb-topic-filter");
+    kbTopicFilter?.addEventListener("change", renderKbTable);
+
     function renderKbTable() {
         if (!kbTableBody) return;
-        const docs = window.kbData || [];
+        const allDocs = window.kbData || [];
+        const labels = new Set(allDocs.flatMap(d => d.topic_labels || []));
+        const selected = labels.has(kbTopicFilter?.value) ? kbTopicFilter.value : "";
+        if (kbTopicFilter) {
+            kbTopicFilter.innerHTML = '<option value="">Tất cả chủ đề</option>' +
+                [...labels].sort((a, b) => a.localeCompare(b, "vi")).map(label =>
+                    `<option value="${escapeHtml(label)}">${escapeHtml(label)}</option>`).join("");
+            kbTopicFilter.value = selected;
+            kbTopicFilter.disabled = !labels.size;
+        }
+        const docs = selected ? allDocs.filter(d => d.topic_labels?.includes(selected)) : allDocs;
         const watcherMap = {};
         (window.watcherItems || []).forEach(w => {
             if (w && w.filename) watcherMap[w.filename] = w;
@@ -2294,6 +2315,7 @@ document.addEventListener("DOMContentLoaded", () => {
                     <td>${idx + 1}</td>
                     <td>
                         <strong>${escapeHtml(d.clean_title)}</strong>
+                        ${d.topic_labels?.length ? `<div class="text-sm">${escapeHtml(d.topic_labels.join(" · "))}</div>` : ""}
                         <div class="text-sm text-muted">${escapeHtml(d.filename)}</div>
                     </td>
                     <td>${d.total_pages || 0}</td>

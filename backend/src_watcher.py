@@ -21,6 +21,7 @@ from backend.config import (
     SRC_WATCH_POLL_SECONDS,
     is_src_auto_watch_enabled,
 )
+from backend import retrieval_tree as _retrieval_tree
 from backend.db import secure_dir_permissions, secure_file_permissions
 import inspect
 from backend.gpu_lock import GPUBusyError, IndexingCancelledError, gpu_coordinator
@@ -28,6 +29,7 @@ from backend.indexer import (
     CorpusBusyError,
     FileModifiedDuringIndexingError,
     KnowledgeIndexer,
+    corpus_writer_lock,
 )
 from backend.pdf_extractor import PDFExtractor
 from backend.runtime_health import runtime_failure_message
@@ -242,6 +244,12 @@ class SrcWatcher:
         self._review_snapshot_cache: Optional[Tuple[tuple, Any, Any]] = None
         self._last_persisted_items_sig: Optional[str] = None
         self._last_state_saved_mono: float = 0.0
+        self._tree_building: bool = False
+        self._tree_state: Dict[str, Any] = self._empty_tree_status("pending")
+        self._tree_verified_cache: Optional[Tuple[tuple, Dict[str, Any]]] = None
+        self._tree_error_attempts: int = 0
+        self._tree_next_retry_at: float = 0.0
+        self._tree_error_trigger_sig: Optional[tuple] = None
         self._load_state()
 
     @staticmethod
@@ -263,6 +271,7 @@ class SrcWatcher:
         self._verified_vector_cache.clear()
         self._review_snapshot_cache = None
         self._last_persisted_items_sig = None
+        self._tree_verified_cache = None
 
     @staticmethod
     def _vector_methods_unpatched(indexer: KnowledgeIndexer) -> bool:
@@ -283,6 +292,7 @@ class SrcWatcher:
             "last_ocr_available": self._last_ocr_available,
             "last_error": self._last_error,
             "last_error_code": self._last_error_code,
+            "tree": self._tree_state,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
@@ -356,6 +366,9 @@ class SrcWatcher:
     def _save_state(self) -> None:
         runtime_dir = self._runtime_dir()
         with self._state_lock:
+            tree_snapshot = dict(self._tree_state)
+            if tree_snapshot.get("status") == "building":
+                tree_snapshot["status"] = "pending"
             payload = {
                 "version": 1,
                 "last_scan_at": self._last_scan_at,
@@ -363,6 +376,7 @@ class SrcWatcher:
                 "last_ocr_available": self._last_ocr_available,
                 "last_error": self._last_error,
                 "last_error_code": self._last_error_code,
+                "tree": tree_snapshot,
                 "items": self._items,
             }
             encoded = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -490,8 +504,104 @@ class SrcWatcher:
             str(self.src_dir.resolve()) if self.src_dir.exists() else "",
             str(self.data_dir),
             str(self.db_path),
+            str(self._sidecar_tree_path()),
             str(self.state_path),
         )
+
+    def _sidecar_tree_path(self) -> Path:
+        return self.db_path.with_name("retrieval_tree.db")
+
+    @staticmethod
+    def _empty_tree_status(status: str = "pending") -> Dict[str, Any]:
+        return {"status": status, "doc_count": 0, "classified_documents": 0,
+                "chunk_count": 0, "unclassified_documents": 0}
+
+    @classmethod
+    def _tree_status_from_health(cls, health: Dict[str, Any]) -> Dict[str, Any]:
+        result = cls._empty_tree_status("ready" if health.get("valid") else "pending")
+        for key in ("doc_count", "classified_documents", "chunk_count"):
+            result[key] = max(0, int(health.get(key) or 0))
+        result["unclassified_documents"] = max(0, result["doc_count"] - result["classified_documents"])
+        return result
+
+    def _tree_fast_sig(self) -> tuple:
+        sidecar_db = self._sidecar_tree_path()
+        try:
+            sidecar_fp = () if sidecar_db.is_symlink() else _retrieval_tree.get_source_binding_fingerprint(sidecar_db)
+        except OSError:
+            sidecar_fp = ()
+        return (
+            _retrieval_tree.get_source_binding_fingerprint(self.db_path),
+            sidecar_fp,
+            str(_retrieval_tree.TAXONOMY_VERSION),
+            str(_retrieval_tree.compute_taxonomy_hash()),
+        )
+
+    def _resolve_public_tree_status(self) -> Dict[str, Any]:
+        with self._state_lock:
+            if self._tree_building:
+                return dict(self._tree_state, status="building")
+            cached = self._tree_verified_cache
+            previous = dict(self._tree_state)
+        sidecar = self._sidecar_tree_path()
+        if not self.db_path.is_file() or sidecar.is_symlink():
+            return self._empty_tree_status("error" if sidecar.is_symlink() else "pending")
+        if cached and cached[0] == self._tree_fast_sig():
+            return dict(cached[1])
+        health = _retrieval_tree.inspect_retrieval_tree_health(self.db_path, sidecar)
+        result = self._tree_status_from_health(health)
+        if not health["valid"] and previous["status"] == "error":
+            result["status"] = "error"
+        return result
+
+    def _sync_retrieval_tree(self, *, batch_mutated_db: bool, has_corpus_docs: bool,
+                             now_wall: float) -> bool:
+        """Reconcile once after a scan, including unfinished work from a previous process."""
+        sidecar = self._sidecar_tree_path()
+        if not self.db_path.is_file() or (not has_corpus_docs and not sidecar.exists()):
+            return False
+        sig = self._tree_fast_sig()
+        cached = self._tree_verified_cache
+        if not batch_mutated_db and cached and cached[0] == sig:
+            return False
+        if self._tree_error_trigger_sig == sig and now_wall < self._tree_next_retry_at:
+            return False
+        refreshed = False
+        try:
+            with corpus_writer_lock(self.db_path, timeout=0.5, cancel_event=self._stop_event):
+                if sidecar.is_symlink():
+                    raise ValueError("Invalid tree destination")
+                health = _retrieval_tree.inspect_retrieval_tree_health(self.db_path, sidecar)
+                if not health["valid"]:
+                    with self._state_lock:
+                        self._tree_building = True
+                        self._tree_verified_cache = None
+                    _retrieval_tree.rebuild_tree(self.db_path, sidecar)
+                    health = _retrieval_tree.inspect_retrieval_tree_health(self.db_path, sidecar)
+                    if not health["valid"]:
+                        raise RuntimeError("Published tree failed validation")
+                    refreshed = True
+                with self._state_lock:
+                    self._tree_state = self._tree_status_from_health(health)
+                    self._tree_verified_cache = (self._tree_fast_sig(), dict(self._tree_state))
+                    self._tree_error_trigger_sig = None
+                    self._tree_error_attempts = 0
+                    self._tree_next_retry_at = 0.0
+                return refreshed
+        except (CorpusBusyError, IndexingCancelledError):
+            with self._state_lock:
+                self._tree_state["status"] = "pending"
+        except Exception:
+            logger.exception("Unable to refresh retrieval tree, retrying after backoff")
+            with self._state_lock:
+                self._tree_state["status"] = "error"
+                self._tree_error_trigger_sig = sig
+                self._tree_error_attempts = min(16, self._tree_error_attempts + 1)
+                self._tree_next_retry_at = time.time() + self._compute_backoff(self._tree_error_attempts)
+        finally:
+            with self._state_lock:
+                self._tree_building = False
+        return False
 
     def _compute_backoff(self, attempts: int) -> float:
         exp = max(0, attempts - 1)
@@ -1188,6 +1298,7 @@ class SrcWatcher:
             "missing_source": 0,
             "waiting_gpu": 0,
             "vectors_synced": 0,
+            "tree_refreshed": False,
             "errors": 0,
             "deferred_for_lock": False,
         }
@@ -1212,6 +1323,7 @@ class SrcWatcher:
             disk_files = self._discover_candidates()
             summary["scanned"] = len(disk_files)
             indexed_map = self._get_existing_indexed_map()
+            publisher_sources = None
 
             with self._state_lock:
                 items = dict(self._items)
@@ -1269,6 +1381,7 @@ class SrcWatcher:
             bg_cancel = _CombinedCancelEvent(self._stop_event, bg_yield_event)
             cur_db_sig = self._db_files_stat_sig()
             batch_vector_counts: Optional[Tuple[Dict[int, int], Dict[int, int]]] = None
+            batch_mutated_db = False
 
             # 2. Reconcile discovered disk files in deterministic order.
             for rel_path in sorted(disk_files.keys()):
@@ -1413,6 +1526,23 @@ class SrcWatcher:
                     "fingerprint": "",
                 }
                 snap_fp = doc_snapshot.get("fingerprint") or ""
+                # A lost watcher checkpoint is not evidence of a new review.
+                # Establish a baseline only for precomputed, hash-bound sources.
+                if (snap_fp and not item.get("review_fingerprint") and db_usable
+                        and db_row["status"] == "indexed"):
+                    if publisher_sources is None:
+                        publisher_sources = set()
+                        with indexer.get_connection() as conn:
+                            if conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_source_pages'"
+                            ).fetchone():
+                                publisher_sources = {
+                                    (r[0], r[1]) for r in conn.execute(
+                                        "SELECT DISTINCT filename, source_sha256 FROM corpus_source_pages"
+                                    )
+                                }
+                    if (rel_path, current_hash) in publisher_sources:
+                        item["review_fingerprint"] = snap_fp
                 has_new_review = bool(snap_fp) and (
                     snap_fp != item.get("review_fingerprint")
                     or (db_usable and db_row.get("status") == "scanned_unocred")
@@ -1612,6 +1742,7 @@ class SrcWatcher:
 
                     if snap_fp:
                         item["review_fingerprint"] = snap_fp
+                    batch_mutated_db = True
                     item["file_hash"] = (res or {}).get("file_hash", current_hash)
                     item["indexed_hash"] = (res or {}).get("file_hash", current_hash)
                     item["vectors_ready"] = bool((res or {}).get("vectors_ready"))
@@ -1679,6 +1810,7 @@ class SrcWatcher:
                             if v_synced and did_val is not None:
                                 self._verified_vector_cache.pop(int(did_val), None)
                                 batch_vector_counts = None
+                                batch_mutated_db = True
                             if not ran_index and v_synced:
                                 summary["vectors_synced"] += 1
                         except IndexingCancelledError:
@@ -1751,6 +1883,12 @@ class SrcWatcher:
             if not ocr_available_checked and sys.platform == "darwin" and self.auto_ocr:
                 ocr_available = self._can_run_local_ocr()
                 ocr_available_checked = True
+
+            summary["tree_refreshed"] = self._sync_retrieval_tree(
+                batch_mutated_db=batch_mutated_db,
+                has_corpus_docs=bool(indexed_map) or batch_mutated_db,
+                now_wall=time.time(),
+            )
 
             with self._state_lock:
                 self._items = items
@@ -1860,6 +1998,11 @@ class SrcWatcher:
                                 items[rel_path].pop("vector_error", None)
                                 items[rel_path].pop("vector_next_retry_at", None)
                 self._items = items
+                self._tree_verified_cache = None
+                self._tree_error_attempts = 0
+                self._tree_next_retry_at = 0.0
+                self._tree_error_trigger_sig = None
+            self._tree_state = self._resolve_public_tree_status()
             self._save_state()
         self._invalidate_idle_caches()
         from backend.source_freshness import clear_freshness_cache
@@ -1893,6 +2036,10 @@ class SrcWatcher:
                             and bool(self._last_ocr_available)
                         )
                         for it in self._items.values()
+                    ) or (
+                        self._tree_state.get("status") == "pending"
+                        and self.db_path.is_file()
+                        and bool(self._items)
                     )
                 if rescan_now:
                     continue
@@ -2094,5 +2241,6 @@ class SrcWatcher:
             "ocr_pages_remaining": ocr_pages_remaining,
             "last_error": last_error,
             "last_error_code": last_error_code,
+            "tree": self._resolve_public_tree_status(),
             "items": public_items,
         }

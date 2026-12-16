@@ -642,9 +642,17 @@ class LearningService:
                 "parent_id": CHILD_TO_PARENT.get(label, {}).get("parent_id", "general"),
                 "parent_label": CHILD_TO_PARENT.get(label, {}).get("parent_label", label),
             })
+        tree = get_topic_tree_catalog(counts)
+        unassigned = set(docs_by_id).difference(*members.values())
+        if unassigned:
+            # Navigation only. Never offer this group as an exercise topic.
+            tree.append({
+                "parent_id": "unclassified", "parent_label": "Chưa phân loại",
+                "document_count": len(unassigned), "children": [],
+            })
         return {
             "topics": topic_items,
-            "topic_tree": get_topic_tree_catalog(counts),
+            "topic_tree": tree,
             "catalog_version": 1,
             "origin": "authored_catalog",
         }

@@ -30,6 +30,7 @@ from backend.text_cleaner import normalize_vietnamese_text
 from backend.topic_tree import (
     CHILD_TO_PARENT,
     PATTERNS,
+    TOPICS,
     TOPIC_TREE,
     infer_query_topic_hierarchy,
     normalized,
@@ -37,7 +38,7 @@ from backend.topic_tree import (
 
 logger = logging.getLogger(__name__)
 
-TAXONOMY_VERSION = "v5-20261105"
+TAXONOMY_VERSION = "v6-20261216"
 
 
 def _detect_locator_kind(filename: str = "", filepath: str = "") -> Tuple[str, str]:
@@ -313,13 +314,22 @@ def build_tree(source_db: Union[Path, str], shadow_db: Union[Path, str]) -> Dict
         docs_rows = dest_conn.execute("SELECT * FROM documents").fetchall()
         docs_map = {row["id"]: row for row in docs_rows}
 
-        chunks_rows = dest_conn.execute("SELECT * FROM chunks ORDER BY doc_id, page_num, chunk_index").fetchall()
+        # Stream without embedding blobs. Only run boundary regexes on possible hits.
+        aliases = {label: tuple(map(normalized, words)) for label, words in TOPICS}
+        titles = {did: normalized(row["clean_title"] or "") for did, row in docs_map.items()}
+        title_hits = {did: {label for label, pat in PATTERNS.items() if pat.search(title)}
+                      for did, title in titles.items()}
+        chunks_rows = dest_conn.execute(
+            "SELECT id, doc_id, page_num, chunk_index, text, filename FROM chunks ORDER BY id"
+        )
+        total_chunks = 0
 
         doc_topic_counts: Dict[Tuple[int, str, str, str], int] = {}
         classified_chunks: Set[int] = set()
         classified_docs: Set[int] = set()
 
         for crow in chunks_rows:
+            total_chunks += 1
             cid = crow["id"]
             did = crow["doc_id"]
             pnum = crow["page_num"]
@@ -327,7 +337,6 @@ def build_tree(source_db: Union[Path, str], shadow_db: Union[Path, str]) -> Dict
             text = crow["text"] or ""
 
             drow = docs_map.get(did)
-            dtitle = drow["clean_title"] if (drow and "clean_title" in drow.keys()) else ""
             dhash = drow["file_hash"] if (drow and "file_hash" in drow.keys() and drow["file_hash"]) else ""
 
             content_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -346,10 +355,11 @@ def build_tree(source_db: Union[Path, str], shadow_db: Union[Path, str]) -> Dict
 
             # Match topics
             norm_text = normalized(text)
-            norm_title = normalized(dtitle)
             chunk_matched = False
             for t_label, pat in PATTERNS.items():
-                if pat.search(norm_text) or pat.search(norm_title):
+                if t_label in title_hits[did] or (
+                    any(word in norm_text for word in aliases[t_label]) and pat.search(norm_text)
+                ):
                     chunk_matched = True
                     p_info = CHILD_TO_PARENT.get(t_label, {})
                     p_id = p_info.get("parent_id", "general")
@@ -375,7 +385,15 @@ def build_tree(source_db: Union[Path, str], shadow_db: Union[Path, str]) -> Dict
             )
 
         total_docs = len(docs_map)
-        total_chunks = len(chunks_rows)
+        # A zero-match group is navigation only, never a retrieval constraint.
+        dest_conn.executemany(
+            "INSERT INTO doc_topics VALUES (?, 'unclassified', 'Chưa phân loại', 'unclassified', 0)",
+            ((did,) for did in docs_map.keys() - classified_docs),
+        )
+        covered = dest_conn.execute("SELECT COUNT(DISTINCT doc_id) FROM doc_topics").fetchone()[0]
+        paths = dest_conn.execute("SELECT COUNT(*) FROM retrieval_tree_nodes").fetchone()[0]
+        if covered != total_docs or paths != total_chunks:
+            raise RuntimeError("Incomplete retrieval tree")
         unclass_docs = total_docs - len(classified_docs)
         unclass_chunks = total_chunks - len(classified_chunks)
 
@@ -555,6 +573,8 @@ def rebuild_tree(source_db: Union[Path, str], shadow_db: Union[Path, str]) -> Di
     stage_path = dest_path.parent / f".{dest_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.stage.db"
     try:
         result = build_tree(src_path, stage_path)
+        if not inspect_retrieval_tree_health(src_path, stage_path)["valid"]:
+            raise RuntimeError("Staged retrieval tree did not pass source validation")
         for journal_suffix in ("-wal", "-shm"):
             side_journal = Path(f"{dest_path}{journal_suffix}")
             if side_journal.exists() and not side_journal.is_symlink():
@@ -1023,6 +1043,12 @@ class TreeSearcher:
                             "chunk_count": chunk_counts.get(t_id, 0),
                         })
 
+            if doc_counts.get("unclassified"):
+                parents["unclassified"] = {
+                    "parent_id": "unclassified", "parent_label": "Chưa phân loại",
+                    "aliases": [], "document_count": doc_counts["unclassified"],
+                    "chunk_count": 0, "children": [],
+                }
             return {
                 "taxonomy_version": meta.get("taxonomy_version", TAXONOMY_VERSION),
                 "taxonomy_hash": meta.get("taxonomy_hash", self._canonical_tax_hash),

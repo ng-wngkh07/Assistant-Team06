@@ -1879,6 +1879,11 @@ class KnowledgeIndexer:
                 pass
 
             watcher_flags = self._load_watcher_sync_flags()
+            from backend.retrieval_tree import read_source_bound_tree_memberships
+            labels_by_doc = {}
+            for label, ids in (read_source_bound_tree_memberships(self.db_path) or {}).items():
+                for did in ids:
+                    labels_by_doc.setdefault(did, []).append(label)
             documents = []
             stale_documents = 0
             searchable_documents = 0
@@ -1887,6 +1892,7 @@ class KnowledgeIndexer:
             ocr_pending_review_documents = 0
             for row in docs:
                 d = dict(row)
+                d["topic_labels"] = sorted(labels_by_doc.get(d["id"], []))
                 key = (d["filename"], d["file_hash"])
                 c = {p for p in captured.get(key, set()) if p <= d["total_pages"]}
                 r = {p for p in reviewed.get(key, set()) if p <= d["total_pages"]}
