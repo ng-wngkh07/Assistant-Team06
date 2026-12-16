@@ -4,6 +4,8 @@ Use temporary data or synthetic fixtures for automated tests. Never point the po
 
 ## Regression checks
 
+In both the upload panel and library picker, request 1 and 10 quiz questions. Verify that blank, 0, 11, negative and fractional counts send no request. Select cards only, confirm that the quiz field is disabled and require 1–15 cards. The material request then carries zero quiz items. Switch back and verify that a quiz can omit cards. Check the weekly lesson form with 0 and 11 as well.
+
 From the repository root, using the project Python environment:
 
 ```bash
