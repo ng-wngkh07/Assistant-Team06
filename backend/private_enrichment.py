@@ -363,7 +363,7 @@ def search_private_enrichment(
     scored: Dict[int, tuple[float, str]] = {}
     with _open_enrichment_db(dir_candidate) as (conn, _root):
         if raw_terms:
-            fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in raw_terms[:10])
+            fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in raw_terms[:32])
             try:
                 rows = conn.execute(
                     """
@@ -377,7 +377,9 @@ def search_private_enrichment(
                     (fts_query, max(top_k * 3, 12)),
                 ).fetchall()
                 for row in rows:
-                    score = max(0.25, 1.0 / (1.0 + abs(float(row["rank"]))))
+                    # SQLite FTS5 gives stronger matches more negative BM25 ranks.
+                    strength = max(0.0, -float(row["rank"]))
+                    score = 0.25 + 0.75 * strength / (1.0 + strength)
                     scored[int(row["chunk_id"])] = (score, str(row["text"]))
             except sqlite3.OperationalError:
                 pass
