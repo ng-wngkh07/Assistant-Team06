@@ -5,6 +5,8 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 ## Unreleased
 
 ### Changed
+- New shared-library scans can enter retrieval automatically on macOS when local vision OCR agrees with Apple Vision on the full normalized transcript and every line meets the confidence threshold. Uncertain pages remain in review. Automatic agreement never grants training approval.
+- Library questions can select a uniquely named PDF and use bilingual tree terminology and example identifiers to locate supporting lines. Existing claim and citation checks still apply.
 - Shared source watching now builds and refreshes the retrieval tree after indexing and on restart. The library reports progress and filters documents by topic, including unmatched documents. The expanded taxonomy requires a tree refresh. Search remains available during the rebuild.
 
 ### Fixed

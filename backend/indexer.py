@@ -1,4 +1,5 @@
 import os
+from backend.scan_policy import retrieval_approved
 import sys
 import hashlib
 import inspect
@@ -620,7 +621,7 @@ class KnowledgeIndexer:
         return False, None, False
 
     def _load_verified_page_reviews(self) -> Dict[Tuple[str, int], Dict[str, Any]]:
-        """Pre-load verified human page reviews strictly keyed by canonical path and page number."""
+        """Load human reviews and retrieval-only OCR decisions strictly keyed by canonical path and page number."""
         latest_page_review_states: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
         try:
@@ -669,6 +670,7 @@ class KnowledgeIndexer:
                     if not r_fn or type(r_page) is not int or r_page < 1:
                         continue
                     norm_fn = str(Path(r_fn))
+                    automatic = retrieval_approved(entry)
                     order = (entry.get("verified_at") or entry.get("reviewed_at") or "", str(cp))
                     prev = latest_page_review_states.get((norm_fn, r_page))
                     if prev is None or order > prev["order"]:
@@ -678,7 +680,7 @@ class KnowledgeIndexer:
                             and entry.get("is_blank")
                             and (entry.get("status") == "VERIFIED_BLANK" or not entry.get("text"))
                         )
-                        is_ver = bool(
+                        is_ver = automatic or bool(
                             entry.get("is_verified")
                             and not entry.get("needs_review")
                             and (bool(entry.get("text")) or is_blank_ver)
@@ -693,6 +695,7 @@ class KnowledgeIndexer:
                             "order": order,
                             "source_hash": s_sha,
                             "is_verified": is_ver,
+                            "automatic": automatic,
                             "is_blank": is_blank_ver,
                             "completeness": completeness,
                             "text": entry.get("text") or "",
@@ -1828,6 +1831,7 @@ class KnowledgeIndexer:
 
             captured: Dict[Tuple[Any, Any], set[int]] = {}
             reviewed: Dict[Tuple[Any, Any], set[int]] = {}
+            automatic_pages: Dict[Tuple[Any, Any], set[int]] = {}
             latest_reviews: Dict[Tuple[Tuple[Any, Any], int], Tuple[Any, Dict[str, Any]]] = {}
 
             for cache_dir in self._ocr_cache_dirs():
@@ -1846,7 +1850,7 @@ class KnowledgeIndexer:
                             continue
                         if entry.get("status") == "CAPTURED_PENDING_REVIEW" or entry.get("text") or entry.get("is_blank"):
                             captured.setdefault(key, set()).add(page)
-                        if entry.get("is_verified") or entry.get("review_schema") or entry.get("verified_by"):
+                        if retrieval_approved(entry) or entry.get("is_verified") or entry.get("review_schema") or entry.get("verified_by"):
                             identity = (key, page)
                             mtime_ns = cp.stat().st_mtime_ns if isinstance(cp, Path) and cp.exists() else 0
                             order = (entry.get("verified_at") or "", mtime_ns, getattr(cp, "name", str(cp)))
@@ -1862,7 +1866,9 @@ class KnowledgeIndexer:
                     and entry.get("is_blank")
                     and (entry.get("status") == "VERIFIED_BLANK" or not entry.get("text"))
                 )
-                if entry.get("is_verified") and not entry.get("needs_review") and (entry.get("text") or is_blank_ver):
+                if retrieval_approved(entry):
+                    automatic_pages.setdefault(key, set()).add(page)
+                elif entry.get("is_verified") and not entry.get("needs_review") and (entry.get("text") or is_blank_ver):
                     reviewed.setdefault(key, set()).add(page)
 
             try:
@@ -1907,7 +1913,8 @@ class KnowledgeIndexer:
                 d.update(
                     ocr_captured_pages=len(c),
                     ocr_reviewed_pages=len(r),
-                    ocr_pending_review_pages=len(c - r),
+                    ocr_auto_accepted_pages=len((c - r) & automatic_pages.get(key, set())),
+                    ocr_pending_review_pages=len(c - r - automatic_pages.get(key, set())),
                     chunk_count=doc_chunks,
                     embedded_chunks=doc_embedded,
                     compatible_embeddings=doc_compat,

@@ -2290,7 +2290,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 statusBadge = `<span class="badge-status error" title="${escapeHtml(d.error_message || w.message || '')}">Lỗi trích xuất</span>`;
             } else if (d.is_scanned) {
                 const captured = d.ocr_captured_pages || w.ocr_pages_captured || 0;
-                const reviewed = d.ocr_reviewed_pages || w.ocr_pages_reviewed || 0;
+                const automatic = d.ocr_auto_accepted_pages || 0;
+                const reviewed = automatic + (d.ocr_reviewed_pages ?? w.ocr_pages_reviewed ?? 0);
                 const holdPages = w.ocr_pages_hold || 0;
                 let label = captured
                     ? `Đã chụp OCR ${captured}/${d.total_pages} · đã duyệt ${reviewed}`
@@ -2300,6 +2301,10 @@ document.addEventListener("DOMContentLoaded", () => {
                     label = `Tìm được phần đã duyệt (${reviewed}/${d.total_pages})${vectorHint}`;
                 } else if (d.status === "indexed" && (d.chunk_count || 0) > 0) {
                     label = `Đã duyệt OCR (${reviewed}/${d.total_pages})${vectorHint}`;
+                }
+                if (automatic) {
+                    label = `OCR tự động đạt ${automatic} trang · đã duyệt thủ công ${reviewed - automatic} · chờ duyệt ${captured - reviewed}${vectorHint}`;
+                    if (holdPages > 0) label += ` · HOLD ${holdPages}`;
                 }
                 const actionBtn = (captured > reviewed || holdPages > 0)
                     ? ` <button type="button" class="btn btn-sm btn-outline btn-kb-open-ocr" data-filename="${escapeHtml(d.filename)}" style="margin-left:6px;padding:1px 6px;font-size:0.75rem;">Duyệt OCR</button>`

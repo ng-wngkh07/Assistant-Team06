@@ -245,6 +245,7 @@ class VisionOCRManager:
         cancel_event: Optional[threading.Event] = None,
         gpu_timeout: float = 30.0,
         preverified_model_digest: Optional[str] = None,
+        check_for_retrieval: bool = False,
     ) -> Dict[str, Any]:
         """Perform OCR under GPU lock and cache results. Never disguises Tesseract as vision."""
         if cancel_event is not None and cancel_event.is_set():
@@ -458,6 +459,12 @@ class VisionOCRManager:
             "revisions": [],
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        if check_for_retrieval:
+            from backend.scan_policy import accept_scan
+            try:
+                accept_scan(entry, image_bytes)
+            except Exception:
+                logger.warning("Independent OCR unavailable. Retaining manual review.")
         self.save_cached_transcript(entry)
         return entry
 
@@ -732,7 +739,8 @@ class VisionOCRManager:
         for p in sorted(active_cache_dir.glob("*.json")):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
-                if not data.get("is_verified"):
+                from backend.scan_policy import retrieval_approved
+                if not data.get("is_verified") and not retrieval_approved(data):
                     results.append(data)
             except Exception:  # nosec B112
                 continue

@@ -4780,6 +4780,23 @@ class PsychologyAgent:
             }
             return
 
+        # The filename selects a source. It need not appear in the passage
+        # used to substantiate a claim (and may itself contain numbers).
+        if (source_document_id is None and not source_page and not material_id
+                and not attachment_filename and isinstance(self.searcher, HybridSearcher)
+                and re.search(r"\.pdf\b", query, re.I)):
+            named = self.searcher.named_pdf(query)
+            if named:
+                source_document_id, filename = named
+                search_scope = {"kind": "document", "document_id": source_document_id}
+                topic = re.sub(
+                    r"(?:(?:theo|according to|in)\s+(?:tài liệu\s+)?[\"“']?)?"
+                    + re.escape(filename) + r"[\"”']?\s*[,;:]?\s*",
+                    " ", unicodedata.normalize("NFC", query), flags=re.I,
+                ).strip()
+                if re.search(r"\w", topic):
+                    query = topic
+
         # 4. Dialogue and bounded followup resolution
         effective_calc_topics = resolve_enabled_calc_topics(
             calc_topics if calc_topics is not None else getattr(self, "calc_topics", None)
@@ -5944,6 +5961,20 @@ class PsychologyAgent:
                     + ", ".join(sorted(matched_answer_ids, key=lambda sid: int(sid[1:])))
                     + ". Phải nêu kết quả và điều kiện từ lời giải này; chỉ nhắc công thức tổng quát là chưa trả lời."
                 )
+            # Give the model the admitted source IDs for a specific
+            # example. The ordinary quote, number and claim gates still apply.
+            if not compare_concepts and not calc_retrieval:
+                labels = re.findall(r"\b[A-Za-z]{1,8}\d{1,8}\b", query)
+                if len(set(labels)) == 1:
+                    anchor = re.compile(r"\b" + re.escape(labels[0]) + r"\b", re.I)
+                    matches = [sid for sid, _ in active_sid_items
+                               if anchor.search(safe_texts_budgeted.get(sid, ""))]
+                    if len(matches) == 1:
+                        local_mode_inst += (
+                            f"\nMã ví dụ trong câu hỏi xuất hiện ở {matches[0]}. "
+                            "Đối chiếu từng giá trị với đúng đối tượng trong ví dụ đó. "
+                            "Dẫn đủ các dòng gốc chứa mã và các giá trị được hỏi, giữ đúng thứ tự."
+                        )
             attachment_notice = ""
             if is_attached_doc_query:
                 attachment_notice = (
