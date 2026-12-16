@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+from backend.scan_policy import retrieval_approved
 from pathlib import Path
 import sys
 import threading
@@ -724,7 +725,7 @@ class SrcWatcher:
                 if not rel or not s_hash or type(p_num) is not int or p_num < 1:
                     continue
                 norm_fn = str(Path(rel))
-                if entry.get("is_verified") and not entry.get("needs_review"):
+                if retrieval_approved(entry) or (entry.get("is_verified") and not entry.get("needs_review")):
                     continue
                 order = (entry.get("created_at") or "", getattr(cp, "name", str(cp)))
                 key3 = (norm_fn, s_hash, p_num)
@@ -971,6 +972,7 @@ class SrcWatcher:
                 comp = ver_info.get("completeness", "complete")
                 page_states[p_key] = {
                     "status": "blank_verified" if ver_info.get("is_blank") else ("partial_verified" if comp != "complete" else "verified"),
+                    "automatic": bool(ver_info.get("automatic")),
                     "completeness": comp,
                     "is_blank": bool(ver_info.get("is_blank")),
                     "updated_at": _utc_now_iso(),
@@ -1056,6 +1058,8 @@ class SrcWatcher:
                         ocr_kwargs["cancel_event"] = cancel_event or self._stop_event
                     if has_kw or "gpu_timeout" in sig_p:
                         ocr_kwargs["gpu_timeout"] = 0.5
+                    if "check_for_retrieval" in sig_p:
+                        ocr_kwargs["check_for_retrieval"] = True
                     if batch_model_digest and (has_kw or "preverified_model_digest" in sig_p):
                         ocr_kwargs["preverified_model_digest"] = batch_model_digest
                 except (TypeError, ValueError):
@@ -1067,12 +1071,14 @@ class SrcWatcher:
                         entry = dict(entry, is_verified=False, needs_review=True)
                 has_unc = bool(entry.get("has_uncertainty"))
                 p_st = "hold" if has_unc else "captured_pending_review"
+                if retrieval_approved(entry):
+                    p_st = "auto_accepted"
                 page_states[p_key] = {
                     "status": p_st,
                     "cache_key": entry.get("cache_key"),
                     "is_blank": bool(entry.get("is_blank")),
                     "has_uncertainty": has_unc,
-                    "reason_code": "ocr_ambiguous" if has_unc else "captured_pending_review",
+                    "reason_code": "ocr_ambiguous" if has_unc else p_st,
                     "updated_at": _utc_now_iso(),
                 }
             except IndexingCancelledError:
@@ -1143,7 +1149,7 @@ class SrcWatcher:
             elif st == "partial_verified":
                 pages_captured += 1
                 pages_hold += 1
-            elif st == "captured_pending_review":
+            elif st in ("captured_pending_review", "auto_accepted"):
                 pages_captured += 1
                 if ps.get("is_blank"):
                     pages_blank += 1
@@ -1229,9 +1235,9 @@ class SrcWatcher:
             else:
                 item["reason_code"] = "indexed"
                 item["message"] = (
-                    "Đã duyệt OCR và lập chỉ mục tự động (kèm vector)."
+                    "Đã đối chiếu OCR và lập chỉ mục tự động (kèm vector)."
                     if item.get("vectors_ready")
-                    else "Đã duyệt OCR và lập chỉ mục từ khóa (chờ vector)."
+                    else "Đã đối chiếu OCR và lập chỉ mục từ khóa (chờ vector)."
                 )
             summary["indexed" if ran_index else "skipped"] += 1
             return
@@ -1268,6 +1274,16 @@ class SrcWatcher:
             item["reason_code"] = "ocr_ambiguous" if has_ambiguous else "partial_review_hold"
             item["message"] = "Một số trang/vùng OCR đang ở trạng thái HOLD chờ kiểm duyệt thủ công."
             summary["hold"] += 1
+        elif (pages_remaining > 0 and sum(
+            ps.get("status") == "auto_accepted" for ps in page_states.values()
+            if isinstance(ps, dict)
+        ) == pages_remaining):
+            # The next snapshot reloads and validates the persisted proof
+            # before indexing. Do not prompt the user during this interval.
+            item["status"] = "processing"
+            item["reason_code"] = "auto_index_pending"
+            item["message"] = "Đã đối chiếu OCR, đang chờ lập chỉ mục và tạo vector."
+            summary["pending"] += 1
         elif pages_captured > pages_reviewed:
             item["status"] = "captured_pending_review"
             item["reason_code"] = "captured_pending_review"

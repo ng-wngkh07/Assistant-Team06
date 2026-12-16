@@ -677,6 +677,26 @@ class HybridSearcher:
                     phrases.append(phrase)
         return " OR ".join('"' + phrase + '"' for phrase in phrases)
 
+    def named_pdf(self, query: str) -> Optional[Tuple[int, str]]:
+        """Resolve one explicitly named library PDF before topic routing.
+
+        Prefer the longest matching name for overlapping basenames. Never
+        choose between duplicates or override a caller's explicit scope.
+        """
+        normalized = unicodedata.normalize("NFC", query).casefold()
+        if len(re.findall(r"\.pdf\b", normalized)) != 1:
+            return None
+        with closing(self.connect()) as conn:
+            rows = conn.execute("SELECT id, filename FROM documents").fetchall()
+        matches = []
+        for did, filename in rows:
+            name = unicodedata.normalize("NFC", Path(filename).name).casefold()
+            if name.endswith(".pdf") and re.search(r"(?<![\w.-])" + re.escape(name) + r"\b", normalized):
+                matches.append((did, name))
+        longest = max((len(name) for _, name in matches), default=0)
+        exact = [pair for pair in matches if len(pair[1]) == longest]
+        return exact[0] if len(exact) == 1 else None
+
     def search_fts(
         self,
         query: str,
@@ -685,6 +705,10 @@ class HybridSearcher:
         document_ids: Optional[Collection[int]] = None,
     ) -> List[Dict[str, Any]]:
         """Perform Full-Text BM25 Search using SQLite FTS5 with heading demotion and document scope."""
+        if document_id is None and document_ids is None:
+            named = self.named_pdf(query)
+            if named:
+                document_id = named[0]
         clean_raw_fts = self._clean_fts_query(query)
         if not clean_raw_fts:
             return []
@@ -848,7 +872,7 @@ class HybridSearcher:
 
                 # 3.5 Distinctive named technical identifiers / acronyms (e.g. IFS, L-System, Write-Back, Fractal)
                 ident_tokens = re.findall(
-                    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+|[A-Z]{2,}[A-Za-z0-9]*)\b",
+                    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+|[A-Z]{2,}[A-Za-z0-9]*|[A-Z]\d{2,8})\b",
                     query,
                 )
                 ident_clauses = []
@@ -1042,7 +1066,19 @@ class HybridSearcher:
 
                     scored_candidates.append((relevance, r))
 
-                scored_candidates.sort(key=lambda x: x[0], reverse=True)
+                # A named example is a stronger anchor than a generic
+                # translated term shared by many chapters.
+                example_labels = {
+                    token for token in unique_idents
+                    if re.fullmatch(r"[A-Z]{1,8}\d{2,8}", token)
+                }
+                if len(example_labels) == 1 and re.search(r"\b(?:example|ví dụ)\b|^\s*\w+\s*:", query, re.I):
+                    label = re.compile(r"\b" + re.escape(next(iter(example_labels))) + r"\b", re.I)
+                    scored_candidates.sort(
+                        key=lambda pair: (bool(label.search(pair[1]["text"])), pair[0]), reverse=True
+                    )
+                else:
+                    scored_candidates.sort(key=lambda x: x[0], reverse=True)
                 for rank_idx, (rel, r) in enumerate(scored_candidates[:limit]):
                     results.append({
                         "chunk_id": r["id"],
