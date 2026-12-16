@@ -3895,7 +3895,7 @@ document.addEventListener("DOMContentLoaded", () => {
         generateBtns.forEach(btn => {
             btn.addEventListener("click", () => {
                 const filename = btn.getAttribute("data-filename");
-                generateFromLibraryDocument(filename);
+                generateFromLibraryDocument(filename, { picker: true });
             });
         });
     }
@@ -3977,66 +3977,43 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
-    async function generateFromLibraryDocument(filename, options = {}) {
-        if (typeof options !== "object" || options === null) {
-            options = {};
-        }
-        // 1. Resolve quiz count
-        let rawQuiz = options.quiz_count !== undefined ? options.quiz_count : null;
-        if (rawQuiz === null) {
-            const isLibPickerActive = libraryPickerModal && (libraryPickerModal.classList.contains("active") || libraryPickerModal.style.display === "flex" || libraryPickerModal.style.display === "block");
-            const libQuizInput = document.getElementById("lib-picker-quiz-count");
-            const studyQuizInput = document.getElementById("study-quiz-count");
-            const learnCountInput = document.getElementById("learning-count");
-            if (isLibPickerActive && libQuizInput && libQuizInput.value.trim()) {
-                rawQuiz = libQuizInput.value.trim();
-            } else if (studyQuizInput && studyQuizInput.value.trim()) {
-                rawQuiz = studyQuizInput.value.trim();
-            } else if (learnCountInput && learnCountInput.value.trim()) {
-                rawQuiz = learnCountInput.value.trim();
-            } else {
-                rawQuiz = "3";
-            }
-        }
-        const quizStr = String(rawQuiz).trim();
-        const quizNum = Number(quizStr);
-        if (!/^\d+$/.test(quizStr) || !Number.isInteger(quizNum) || quizNum < 0 || quizNum > 10) {
-            const msg = `Số câu trắc nghiệm phải là số nguyên từ 0 đến 10 (nhận được: "${quizStr}"). Vui lòng kiểm tra lại.`;
-            if (studyToolStatus) studyToolStatus.textContent = `❌ ${msg}`;
-            alert(msg);
-            return;
-        }
-        const quizCount = quizNum;
+    for (const prefix of ["study", "lib-picker"]) {
+        const toggle = document.getElementById(prefix + "-cards-only");
+        if (!toggle) continue;
+        const syncCounts = () => {
+            const quiz = document.getElementById(prefix + "-quiz-count");
+            const cards = document.getElementById(prefix + "-flashcard-count");
+            quiz.disabled = toggle.checked;
+            cards.min = toggle.checked ? "1" : "0";
+            cards.required = true;
+            if (cards.labels?.length) cards.labels[0].textContent = "Số flashcard (" + cards.min + "–15)";
+        };
+        toggle.addEventListener("change", syncCounts);
+        window.addEventListener("pageshow", syncCounts);
+        syncCounts();
+    }
 
-        // 2. Resolve flashcard count (0-15, default 5, separate from quiz count)
-        let rawFlash = options.flashcard_count !== undefined ? options.flashcard_count : null;
-        if (rawFlash === null) {
-            const isLibPickerActive = libraryPickerModal && (libraryPickerModal.classList.contains("active") || libraryPickerModal.style.display === "flex" || libraryPickerModal.style.display === "block");
-            const libFlashInput = document.getElementById("lib-picker-flashcard-count");
-            const studyFlashInput = document.getElementById("study-flashcard-count");
-            if (isLibPickerActive && libFlashInput && libFlashInput.value.trim()) {
-                rawFlash = libFlashInput.value.trim();
-            } else if (studyFlashInput && studyFlashInput.value.trim()) {
-                rawFlash = studyFlashInput.value.trim();
-            } else {
-                rawFlash = "5";
-            }
-        }
-        const flashStr = String(rawFlash).trim();
-        const flashNum = Number(flashStr);
-        if (!/^\d+$/.test(flashStr) || !Number.isInteger(flashNum) || flashNum < 0 || flashNum > 15) {
-            const msg = `Số thẻ flashcard phải là số nguyên từ 0 đến 15 (nhận được: "${flashStr}"). Vui lòng kiểm tra lại.`;
-            if (studyToolStatus) studyToolStatus.textContent = `❌ ${msg}`;
-            alert(msg);
+    async function generateFromLibraryDocument(filename, options = {}) {
+        const prefix = options.picker ? "lib-picker" : "study";
+        const cardsOnly = document.getElementById(prefix + "-cards-only")?.checked;
+        const quiz = document.getElementById(prefix + "-quiz-count");
+        const cards = document.getElementById(prefix + "-flashcard-count");
+        const minCards = cardsOnly ? 1 : 0;
+        const validCount = (field, min, max) => /^\d+$/.test(field.value)
+            && Number(field.value) >= min && Number(field.value) <= max;
+        if (!cardsOnly && !validCount(quiz, 1, 10)) {
+            alert("Số câu trắc nghiệm phải là số nguyên từ 1 đến 10.");
+            quiz.focus();
             return;
         }
-        const flashcardCount = flashNum;
-        if (quizCount + flashcardCount < 1) {
-            const msg = "Cần yêu cầu ít nhất 1 câu trắc nghiệm hoặc 1 thẻ ghi nhớ.";
-            if (studyToolStatus) studyToolStatus.textContent = `❌ ${msg}`;
-            alert(msg);
+        if (!validCount(cards, minCards, 15)) {
+            alert(`Số thẻ flashcard phải là số nguyên từ ${minCards} đến 15.`);
+            cards.focus();
             return;
         }
+        // The material API uses zero only to omit the quiz.
+        const quizCount = cardsOnly ? 0 : Number(quiz.value);
+        const flashcardCount = Number(cards.value);
 
         // 3. Resolve difficulty
         let difficulty = options.difficulty;
@@ -4097,7 +4074,7 @@ document.addEventListener("DOMContentLoaded", () => {
         showStudyLoading(
             requestId,
             `Đang xử lý "${filename}"...`,
-            `AI đang tổng hợp nội dung và tạo ${quizCount} câu trắc nghiệm (độ khó: ${difficulty}) & ${flashcardCount} flashcards...`
+            cardsOnly ? `Đang tạo ${flashcardCount} flashcard…` : `AI đang tổng hợp nội dung và tạo ${quizCount} câu trắc nghiệm (độ khó: ${difficulty}) & ${flashcardCount} flashcards...`
         );
 
         try {
@@ -4152,7 +4129,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 // User remained explicitly waiting: open the study material modal directly
                 openStudyMaterial(data.material);
                 if (studyToolStatus) {
-                    if (data.material.warning || actualCount < reqCount) {
+                    if (cardsOnly) {
+                        studyToolStatus.textContent = `Đã tạo ${(data.material.flashcards || []).length}/${flashcardCount} flashcard. ${data.material.warning || ""}`;
+                    } else if (data.material.warning || actualCount < reqCount) {
                         studyToolStatus.textContent = `⚠️ Đã tạo ${actualCount}/${reqCount} câu trắc nghiệm (độ khó ${data.material.difficulty || difficulty}) và ${(data.material.flashcards || []).length} flashcards cho "${filename}". ${data.material.warning || "Một số câu chưa đạt kiểm định đã bị loại."}`;
                     } else {
                         studyToolStatus.textContent = `✅ Đã tạo thành công ${actualCount} câu trắc nghiệm (độ khó: ${data.material.difficulty || difficulty}) và ${(data.material.flashcards || []).length} flashcards cho "${filename}".${provNotice}`;

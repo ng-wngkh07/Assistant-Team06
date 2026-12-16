@@ -159,7 +159,11 @@
     const course = (courseInput?.value || '').trim();
     const lesson_title = (titleInput?.value || '').trim();
     const status = statusSelect?.value || 'upcoming';
-    const question_count = Math.max(1, Math.min(10, parseInt(countInput?.value || '4', 10) || 4));
+    const question_count = Number(countInput?.value);
+    if (!Number.isInteger(question_count) || question_count < 1 || question_count > 10) {
+      if (msgEl) msgEl.textContent = 'Số câu bài tập phải là số nguyên từ 1 đến 10.';
+      return;
+    }
 
     if (!course || !lesson_title) {
       if (msgEl) msgEl.textContent = '⚠️ Vui lòng nhập đầy đủ môn học và tên bài học trong tuần.';
