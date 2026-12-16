@@ -2333,9 +2333,11 @@ document.addEventListener("DOMContentLoaded", () => {
         if (typeof kbTableBody.querySelectorAll === "function") {
             kbTableBody.querySelectorAll(".btn-kb-open-ocr").forEach(btn => {
                 btn.addEventListener("click", () => {
-                    if (kbModal) kbModal.style.display = "none";
-                    if (ocrModal) ocrModal.style.display = "flex";
-                    loadOcrReviews();
+                    if (!btn.dataset.filename || !ocrModal) return;
+                    if (kbModal) {
+                        kbModal.classList.remove("active");
+                    }
+                    openOcrReviews(btn.dataset.filename);
                 });
             });
         }
@@ -2400,13 +2402,27 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let currentOcrKey = null;
 
-    if (btnOpenOcrReview && ocrModal) {
-        btnOpenOcrReview.addEventListener("click", () => {
-            ocrModal.classList.add("active");
-            ocrModal.style.display = "flex";
-            loadOcrReviews();
+    let ocrReviewSource = "";
+    let ocrListRequest = 0;
+
+    function openOcrReviews(filename = "") {
+        ocrReviewSource = filename;
+        currentOcrKey = null;
+        ocrModal.classList.add("active");
+        ocrModal.style.display = "flex";
+        loadOcrReviews();
+        const select = document.getElementById("ocr-run-filename");
+        if (select && filename) {
+            const option = document.createElement("option");
+            option.value = option.textContent = filename;
+            select.replaceChildren(option);
+        } else {
             populateOcrDocDropdown();
-        });
+        }
+    }
+
+    if (btnOpenOcrReview && ocrModal) {
+        btnOpenOcrReview.addEventListener("click", () => openOcrReviews());
         if (btnCloseOcrModal) {
             btnCloseOcrModal.addEventListener("click", () => {
                 ocrModal.classList.remove("active");
@@ -2441,22 +2457,33 @@ document.addEventListener("DOMContentLoaded", () => {
 
     async function loadOcrReviews() {
         if (!ocrTableBody) return;
+        const request = ++ocrListRequest;
+        const source = ocrReviewSource;
+        const query = source ? "?" + new URLSearchParams({ needs_review: "true", source_relpath: source }) : "";
         ocrTableBody.innerHTML = '<tr><td colspan="5" style="text-align: center;">Đang tải danh sách...</td></tr>';
         if (ocrEditorPane) ocrEditorPane.style.display = "none";
         try {
-            const res = await fetch("/api/ocr/reviews");
+            const res = await fetch("/api/ocr/reviews" + query);
             if (!res.ok) throw new Error("Lỗi tải danh sách OCR");
             const data = await res.json();
-            const records = data.records || [];
+            if (request !== ocrListRequest) return;
+            let records = data.records || [];
+            if (source) {
+                records = records.filter(r => r.source_relpath === source && r.needs_review === true)
+                    .sort((a, b) => a.page_num - b.page_num);
+            }
             if (records.length === 0) {
-                ocrTableBody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">Chưa có bản ghi OCR nào trong bộ nhớ tạm.</td></tr>';
+                ocrTableBody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted);">' + (source ? "Không còn trang cần duyệt trong tài liệu này." : "Chưa có bản ghi OCR nào trong bộ nhớ tạm.") + '</td></tr>';
                 return;
             }
             let html = "";
             records.forEach(r => {
                 const hasPendingRegions = Array.isArray(r.pending_region_ids) && r.pending_region_ids.length > 0;
                 let statusBadge = '<span class="badge" style="background:#fef7e0;color:#b06000;" title="Bản chép đã chụp OCR, cần đối chiếu trang gốc trước khi đưa vào tìm kiếm">Đã chụp · Cần duyệt</span>';
-                if (r.has_uncertainty || hasPendingRegions) {
+                const automatic = r.status === "AUTO_RETRIEVAL" && r.needs_review === false && !r.is_verified;
+                if (automatic) {
+                    statusBadge = '<span class="badge">OCR tự động đạt · chỉ dùng để tra cứu</span>';
+                } else if (r.has_uncertainty || hasPendingRegions) {
                     statusBadge = '<span class="badge" style="background:#fdecea;color:#b3261e;" title="Có vùng chữ khó đọc/chưa xác nhận đang giữ HOLD">HOLD · Cần kiểm tra</span>';
                 } else if (r.is_verified && !r.needs_review) {
                     statusBadge = r.is_blank
@@ -2470,9 +2497,9 @@ document.addEventListener("DOMContentLoaded", () => {
                         <td><code>${escapeHtml(r.backend || "")}</code></td>
                         <td>${statusBadge}</td>
                         <td>
-                            <button class="btn btn-sm btn-outline btn-review-ocr" data-key="${escapeHtml(r.cache_key)}">
+                            ${automatic ? "" : `<button class="btn btn-sm btn-outline btn-review-ocr" data-key="${escapeHtml(r.cache_key)}">
                                 ${r.is_verified ? "Xem lại" : "✏️ Soát lỗi & Duyệt"}
-                            </button>
+                            </button>`}
                         </td>
                     </tr>
                 `;
@@ -2486,6 +2513,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 });
             });
         } catch (e) {
+            if (request !== ocrListRequest) return;
             ocrTableBody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: red;">${escapeHtml(e.message)}</td></tr>`;
         }
     }
@@ -2516,6 +2544,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const res = await fetch("/api/status");
             if (!res.ok) return;
             const data = await res.json();
+            if (ocrReviewSource) return;
             const docs = (data.knowledge_base && data.knowledge_base.documents) || [];
             select.innerHTML = "";
             docs.forEach(d => {

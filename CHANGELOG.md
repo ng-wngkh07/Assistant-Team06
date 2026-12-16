@@ -10,6 +10,7 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 - Shared source watching now builds and refreshes the retrieval tree after indexing and on restart. The library reports progress and filters documents by topic, including unmatched documents. The expanded taxonomy requires a tree refresh. Search remains available during the rebuild.
 
 ### Fixed
+- Opening OCR review from the library now lists only pending pages of the selected document, including after refresh. The full history distinguishes automatic retrieval from manual review.
 - Private DataFlow answers use plain text without public citation requirements. Private search ranks stronger FTS5 matches first and preserves the citation firewall.
 
 ### Added
