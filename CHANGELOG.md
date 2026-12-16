@@ -4,6 +4,8 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 
 ## Unreleased
 
+- Study quizzes now require 1–10 questions. A separate cards-only option skips the quiz. Invalid weekly question counts prompt correction.
+
 ### Changed
 - New shared-library scans can enter retrieval automatically on macOS when local vision OCR agrees with Apple Vision on the full normalized transcript and every line meets the confidence threshold. Uncertain pages remain in review. Automatic agreement never grants training approval.
 - Library questions can select a uniquely named PDF and use bilingual tree terminology and example identifiers to locate supporting lines. Existing claim and citation checks still apply.
