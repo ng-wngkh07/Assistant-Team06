@@ -45,7 +45,9 @@ for observation in observations {
     guard confidence.isFinite, confidence >= 0.0, confidence <= 1.0 else {
         fail("Invalid line confidence: \(candidate.confidence)")
     }
+    let box = observation.boundingBox
     lines.append([
+        "box": [box.minX, 1 - box.maxY, box.maxX, 1 - box.minY],
         "text": candidate.string,
         "confidence": confidence,
     ])

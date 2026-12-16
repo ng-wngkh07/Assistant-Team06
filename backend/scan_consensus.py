@@ -91,6 +91,71 @@ def _run_apple_vision_ocr(
     return lines
 
 
+def _table_matches(lines: list[dict], text: str, delimiter: str) -> list[int] | None:
+    """Check a single rectangular transcript against independent top-left image boxes."""
+    transcript = [line for line in text.splitlines() if line.strip()]
+    first = next((i for i, line in enumerate(transcript) if delimiter in line), None)
+    if first is None:
+        return None
+    rows = []
+    for i, line in enumerate(transcript[first:]):
+        if delimiter == "|":
+            line = line.strip().removeprefix("|").removesuffix("|")
+        cells = [normalize_transcript(cell) for cell in line.split(delimiter)]
+        if len(cells) < 2 or not all(cells) or (rows and len(cells) != len(rows[0])):
+            return None
+        if delimiter == "|" and i == 1 and all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+            continue
+        rows.append(cells)
+    if len(rows) < 2 or first + len(rows) * len(rows[0]) != len(lines):
+        return None
+
+    # Sort observations geometrically, independently of Vision's reading order.
+    boxes = []
+    for item in lines:
+        box = item.get("box")
+        if (not isinstance(box, list) or len(box) != 4
+                or not all(type(v) in (float, int) and 0 <= v <= 1 for v in box)):
+            return None
+        left, top, right, bottom = box
+        if left >= right or top >= bottom:
+            return None
+        boxes.append((left, top, right, bottom, normalize_transcript(item["text"])))
+    boxes.sort(key=lambda b: b[1] + b[3])
+    previous_bottom = 0.0
+    for line, box in zip(transcript[:first], boxes[:first]):
+        if box[1] < previous_bottom or box[4] != normalize_transcript(line):
+            return None
+        previous_bottom = box[3]
+
+    grid = []
+    width = len(rows[0])
+    for index, cells in enumerate(rows):
+        start = first + index * width
+        row = sorted(boxes[start:start + width])
+        top = min(b[1] for b in row)
+        bottom = max(b[3] for b in row)
+        overlap = min(b[3] for b in row) - max(b[1] for b in row)
+        if top < previous_bottom or overlap < 0.5 * (bottom - top):
+            return None
+        if [b[4] for b in row] != cells:
+            return None
+        grid.append(row)
+        previous_bottom = bottom
+
+    # Columns must form disjoint bands and share a left, center or right alignment.
+    previous_right = 0.0
+    for column in zip(*grid):
+        if min(b[0] for b in column) < previous_right:
+            return None
+        tolerance = 0.5 * min(b[3] - b[1] for b in column)
+        anchors = [(b[0], (b[0] + b[2]) / 2, b[2]) for b in column]
+        if min(max(edge) - min(edge) for edge in zip(*anchors)) > tolerance:
+            return None
+        previous_right = max(b[2] for b in column)
+    return [len(rows), width]
+
+
 def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
     """Verify png against text with independent accurate Apple Vision OCR; return JSON-safe dict or None."""
     try:
@@ -129,7 +194,12 @@ def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
             return None
 
         norm_ocr = normalize_transcript(ocr_raw)
-        if not norm_ocr or norm_ocr != norm_text:
+        delimiter = "\t" if "\t" in text else "|"
+        table = sum(delimiter in line for line in text.splitlines()) >= 2
+        shape = _table_matches(lines, text, delimiter) if table else None
+        if table and not shape:
+            return None
+        if not table and (not norm_ocr or norm_ocr != norm_text):
             return None
 
         return {
@@ -140,6 +210,7 @@ def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
             "language_correction": False,
             "confidence_threshold": MIN_CONFIDENCE,
             "matched": True,
+            **({"table_shape": shape, "layout": "cell_boxes_v1"} if shape else {}),
         }
     except Exception:
         return None
