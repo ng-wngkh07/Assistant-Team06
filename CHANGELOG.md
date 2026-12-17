@@ -15,6 +15,7 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 - Shared source watching now builds and refreshes the retrieval tree after indexing and on restart. The library reports progress and filters documents by topic, including unmatched documents. The expanded taxonomy requires a tree refresh. Search remains available during the rebuild.
 
 ### Fixed
+- CI workflows now prevent duplicate feature-branch `Team feature checks` runs, cancel superseded PR workflows, route macOS feature and Swift CodeQL jobs to `macos-15-intel` while preserving required `features (macos-latest)` check names, isolate Swift CodeQL to `.swift` changes with both OCR helpers compiled, upgrade checkout/Python actions to Node 24 (`v7`), and resolve open CodeQL range-overlap and Bandit annotations in `backend/`.
 - Opening OCR review from the library now lists only pending pages of the selected document, including after refresh. The full history distinguishes automatic retrieval from manual review.
 - Private DataFlow answers use plain text without public citation requirements. Private search ranks stronger FTS5 matches first and preserves the citation firewall.
 

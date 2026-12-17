@@ -1,21 +1,38 @@
 name: Team feature checks
 on:
   push:
+    branches: [ "main" ]
   pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
+
 jobs:
   features:
+    name: features (${{ matrix.check_name }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - check_name: windows-latest
+            runner: windows-latest
+          - check_name: macos-latest
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     env:
       PYTHONUTF8: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           cache: pip
@@ -26,7 +43,7 @@ jobs:
             requirements/constraints-web-py312.txt
       - run: python -m pip install -r requirements/requirements-windows.txt
       - run: python -m pip check
-      - run: python -m compileall -q backend scripts
+      - run: python -m compileall -q backend scripts run.py
       - run: python scripts/ops/dev.py demo
       - run: python scripts/ops/dev.py check
       - if: runner.os == 'Windows'
@@ -41,11 +58,13 @@ jobs:
   history:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - run: python scripts/ops/check_history.py --base "${{ github.event.pull_request.base.sha }}"

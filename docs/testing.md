@@ -52,8 +52,11 @@ Optional adapter checks use `ui/requirements.txt` and `tests/test_streamlit_flow
 
 ## CI security workflows
 
-GitHub Actions runs the following automated security workflows:
+GitHub Actions runs the following automated feature and security workflows:
 
+- **Team feature checks** (`.github/workflows/team-checks.yml`): Runs on pushes to `main`, pull requests to `main`, and manual dispatch with concurrency cancellation on PR branches. Preserves the required `features (windows-latest)` (`windows-latest`), `features (macos-latest)` (`macos-15-intel`), and `history` (PR-only `ubuntu-latest`) status checks.
+- **CodeQL Advanced** (`.github/workflows/codeql.yml`): Scans `actions`, `javascript-typescript`, and `python` on `ubuntu-latest` for pushes to `main`, pull requests to `main`, weekly schedule, and manual dispatch.
+- **CodeQL Swift** (`.github/workflows/codeql-swift.yml`): Scans `swift` on `macos-15-intel` when `.swift` files or the workflow itself change on `main` pushes or PRs, plus weekly schedule and manual dispatch, compiling both `scripts/ops/apple_vision_ocr.swift` and `backend/vision_ocr.swift`.
 - **Bandit** (`.github/workflows/codacy.yml`, historical filename): Scans every tracked Python file, including tests, with `bandit[sarif]==1.9.4`. Its official SARIF formatter preserves native LOW/note, MEDIUM/warning and HIGH/error levels; no findings or rules are filtered. Execution failures, incomplete analysis and parse errors fail the workflow. This replaces the legacy Codacy wrapper that classified LOW test assertions as error-level alerts. Findings still require review; a green workflow is not a clean security audit.
 - **Actionlint** (`.github/workflows/actionlint.yml`): Validates GitHub Actions workflow syntax and ShellCheck rules on pull requests to `main`, pushes to `main`, and manual dispatch. Run locally with `actionlint`.
 - **Dependency Review** (`.github/workflows/dependency-review.yml`): Fails the check when a pull request to `main` introduces dependencies with moderate or higher severity vulnerabilities across runtime, development, and unknown scopes. The repository dependency graph must be enabled for this check to run.
