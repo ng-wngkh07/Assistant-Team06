@@ -91,7 +91,7 @@ def _run_apple_vision_ocr(
     return lines
 
 
-def _table_matches(lines: list[dict], text: str, delimiter: str) -> list[int] | None:
+def _table_matches(lines: list[dict], text: str, delimiter: str) -> dict | None:
     """Check a single rectangular transcript against independent top-left image boxes."""
     transcript = [line for line in text.splitlines() if line.strip()]
     first = next((i for i, line in enumerate(transcript) if delimiter in line), None)
@@ -153,7 +153,33 @@ def _table_matches(lines: list[dict], text: str, delimiter: str) -> list[int] | 
         if min(max(edge) - min(edge) for edge in zip(*anchors)) > tolerance:
             return None
         previous_right = max(b[2] for b in column)
-    return [len(rows), width]
+    shape = [len(rows), width]
+    return {"table_shape": shape, "layout": "cell_boxes_v1",
+            "tables": [{"shape": shape, "titles": transcript[:first], "rows": rows, "spans": []}]}
+
+
+def _borderless(lines: list[dict], text: str) -> dict | bool | None:
+    """Infer rows from independent observations, then verify every transcript row."""
+    bands = []
+    for item in sorted(lines, key=lambda line: line["box"][1]):
+        left, top, right, bottom = item["box"]
+        if not bands or top >= bands[-1][0]:
+            bands.append((bottom, []))
+        bands[-1][1].append((left, normalize_transcript(item["text"])))
+    first = next((i for i, (_, band) in enumerate(bands) if len(band) > 1), None)
+    if first is None or sum(len(b) > 1 for _, b in bands) < 2:
+        return None
+    rows = [[value for _, value in sorted(b)] for _, b in bands]
+    if any(not cell or "|" in cell for row in rows for cell in row):
+        return False
+    if len(rows) - first < 3 or any(len(row) != len(rows[first]) for row in rows[first:]):
+        return False
+    actual = [normalize_transcript(line) for line in text.splitlines() if line.strip()]
+    if actual not in ([" ".join(row) for row in rows], [cell for row in rows for cell in row]):
+        return False
+    # Reuse strict overlap, non-intersection and alignment checks for inferred cells.
+    grid = "\n".join("\t".join(row) for row in rows)
+    return _table_matches(lines, grid, "\t") or False
 
 
 def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
@@ -194,6 +220,8 @@ def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
             return None
 
         norm_ocr = normalize_transcript(ocr_raw)
+        if r"\t" in text and r"\n" in text and text.count(r"\t") >= 2:
+            text = text.replace(r"\n", "\n").replace(r"\t", "\t")
         delimiter = "\t" if "\t" in text else "|"
         table = sum(delimiter in line for line in text.splitlines()) >= 2
         layout = None
@@ -203,10 +231,13 @@ def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
             if layout is False:
                 return None
         if table and not layout:
-            shape = _table_matches(lines, text, delimiter)
-            if not shape:
+            layout = _table_matches(lines, text, delimiter)
+            if not layout:
                 return None
-            layout = {"table_shape": shape, "layout": "cell_boxes_v1"}
+        elif not layout and all("box" in item for item in lines) and len(lines) >= 4:
+            layout = _borderless(lines, text)
+            if layout is False:
+                return None
         if not layout and (not norm_ocr or norm_ocr != norm_text):
             return None
 
