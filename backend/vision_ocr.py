@@ -317,6 +317,15 @@ class VisionOCRManager:
             bg.alpha_composite(rgba)
             is_blank = all(low == high for low, high in bg.convert("RGB").getextrema())
 
+        recognition_image = image_bytes
+        preparation = {}
+        if (check_for_retrieval and not is_blank and sys.platform == "darwin"
+                and active_backend == BACKEND_OLLAMA_VISION):
+            from backend.scan_deskew import prepare_scan
+            recognition_image, preparation = prepare_scan(image_bytes)
+            if len(recognition_image) > self.max_image_mb * 1024 * 1024:
+                recognition_image, preparation = image_bytes, {}
+
         if is_blank:
             text = ""
         elif active_backend == BACKEND_TESSERACT:
@@ -376,7 +385,7 @@ class VisionOCRManager:
 
                         try:
                             res = native_client.generate_from_image(
-                                image_bytes,
+                                recognition_image,
                                 **gen_kwargs,
                             )
                         except ValueError as err:
@@ -391,7 +400,7 @@ class VisionOCRManager:
                             retry_kwargs["max_tokens"] = 4096
                             try:
                                 res = native_client.generate_from_image(
-                                    image_bytes,
+                                    recognition_image,
                                     **retry_kwargs,
                                 )
                             except ValueError as err:
@@ -462,6 +471,10 @@ class VisionOCRManager:
         if check_for_retrieval:
             from backend.scan_policy import accept_scan
             try:
+                if preparation:
+                    entry["scan_preparation"] = {
+                        **preparation, "sha256": hashlib.sha256(recognition_image).hexdigest(),
+                    }
                 accept_scan(entry, image_bytes)
             except Exception:
                 logger.warning("Independent OCR unavailable. Retaining manual review.")

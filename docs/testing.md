@@ -16,6 +16,10 @@ Start the local server with source watching enabled and an isolated library. Add
 
 Compare each row, span and value against the source image. Check that the second table stays separate. Query `/api/ocr/reviews?needs_review=true` scoped to the file. With matching high-confidence readings on all clear pages, expect only page 5. Check page numbers and vectors in the index, including page 6, and confirm that page 5 contributes no searchable content. Repeat with swapped values, missing text and a low-confidence line. Each affected page must stay in review. Automatic retrieval must never mark a page as human verified.
 
+### Skew and borderless scan checks
+
+Use a fresh image-only PDF with a tilted ruled table, a low-contrast unruled table, a blurred page and legible text after the blur. Include an unaltered paper scan. Check the original page hash and compare each cell, number, accent and page number against the image. Test both tilt directions. Confirm that skew correction leaves horizontal pages unchanged. Check that misaligned columns, missing observations, changed digits or confidence below 0.95 cannot authorize a table. Compare the file's review queue with indexed page numbers and search for a token unique to the uncertain page. Existing human decisions must remain intact.
+
 ## Regression checks
 
 In both the upload panel and library picker, request 1 and 10 quiz questions. Verify that blank, 0, 11, negative and fractional counts send no request. Select cards only, confirm that the quiz field is disabled and require 1–15 cards. The material request then carries zero quiz items. Switch back and verify that a quiz can omit cards. Check the weekly lesson form with 0 and 11 as well.

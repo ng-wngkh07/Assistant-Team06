@@ -35,6 +35,12 @@ def accept_scan(entry, png):
             or hashlib.sha256(png).hexdigest() != entry["image_hash"]):
         return
     from backend.scan_consensus import check_scan
+    if entry.get("scan_preparation"):
+        # Reproduce the exact inference image from the immutable source.
+        from backend.scan_deskew import prepare_scan
+        png, details = prepare_scan(png)
+        if entry["scan_preparation"] != {**details, "sha256": hashlib.sha256(png).hexdigest()}:
+            return
     proof = check_scan(png, entry["text"])
     if proof:
         candidate = dict(entry, status="AUTO_RETRIEVAL", needs_review=False, consensus=proof)

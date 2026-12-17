@@ -7,6 +7,7 @@ Changes are grouped by their effect on the product. Unreleased work has not been
 - Study quizzes now require 1–10 questions. A separate cards-only option skips the quiz. Invalid weekly question counts prompt correction.
 
 ### Changed
+- On macOS, new scans can be straightened and contrast adjusted before OCR. Aligned borderless tables retain their rows and columns when both readers agree. Original page images remain available for review.
 - On macOS, scan verification now uses visible grid lines to check merged cells, wrapped text and separate tables on one page. Uncertain pages stay in review.
 - On macOS, OCR can now verify rectangular tables by matching each cell to its image position, even when Apple Vision reads columns first. Ambiguous layouts stay in review.
 - New shared-library scans can enter retrieval automatically on macOS when local vision OCR agrees with Apple Vision on the full normalized transcript and every line meets the confidence threshold. Uncertain pages remain in review. Automatic agreement never grants training approval.
