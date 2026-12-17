@@ -196,10 +196,18 @@ def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
         norm_ocr = normalize_transcript(ocr_raw)
         delimiter = "\t" if "\t" in text else "|"
         table = sum(delimiter in line for line in text.splitlines()) >= 2
-        shape = _table_matches(lines, text, delimiter) if table else None
-        if table and not shape:
-            return None
-        if not table and (not norm_ocr or norm_ocr != norm_text):
+        layout = None
+        if len(png) > len(PNG_SIGNATURE) and len(lines) >= 4 and all("box" in line for line in lines):
+            from backend.table_geometry import verify_grid
+            layout = verify_grid(png, lines, text)
+            if layout is False:
+                return None
+        if table and not layout:
+            shape = _table_matches(lines, text, delimiter)
+            if not shape:
+                return None
+            layout = {"table_shape": shape, "layout": "cell_boxes_v1"}
+        if not layout and (not norm_ocr or norm_ocr != norm_text):
             return None
 
         return {
@@ -210,7 +218,7 @@ def check_scan(png: bytes, text: str) -> dict[str, Any] | None:
             "language_correction": False,
             "confidence_threshold": MIN_CONFIDENCE,
             "matched": True,
-            **({"table_shape": shape, "layout": "cell_boxes_v1"} if shape else {}),
+            **(layout or {}),
         }
     except Exception:
         return None
