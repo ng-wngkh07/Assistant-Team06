@@ -2,6 +2,20 @@
 
 Use temporary data or synthetic fixtures for automated tests. Never point the portable suite at a serving knowledge base.
 
+## Scanned tables on macOS
+
+Start the local server with source watching enabled and an isolated library. Add an image-only PDF with seven pages in this order.
+
+1. A header spanning two columns above ordinary rows.
+2. A label spanning two adjacent rows in the first column.
+3. Two wrapped labels in the same column.
+4. Two separate ruled tables with distinct values.
+5. A blurred page without reliable text.
+6. A clear printed paragraph.
+7. A titled rectangular table with tall lettering on a short page.
+
+Compare each row, span and value against the source image. Check that the second table stays separate. Query `/api/ocr/reviews?needs_review=true` scoped to the file. With matching high-confidence readings on all clear pages, expect only page 5. Check page numbers and vectors in the index, including page 6, and confirm that page 5 contributes no searchable content. Repeat with swapped values, missing text and a low-confidence line. Each affected page must stay in review. Automatic retrieval must never mark a page as human verified.
+
 ## Regression checks
 
 In both the upload panel and library picker, request 1 and 10 quiz questions. Verify that blank, 0, 11, negative and fractional counts send no request. Select cards only, confirm that the quiz field is disabled and require 1–15 cards. The material request then carries zero quiz items. Switch back and verify that a quiz can omit cards. Check the weekly lesson form with 0 and 11 as well.

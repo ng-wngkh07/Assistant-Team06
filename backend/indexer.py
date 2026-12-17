@@ -691,6 +691,10 @@ class KnowledgeIndexer:
                             else "complete"
                         )
                         s_sha = entry.get("source_hash") or entry.get("source_sha256") or ""
+                        page_text = entry.get("text") or ""
+                        if automatic and entry["consensus"].get("tables"):
+                            from backend.table_geometry import format_tables
+                            page_text = format_tables(entry["consensus"]["tables"])
                         latest_page_review_states[(norm_fn, r_page)] = {
                             "order": order,
                             "source_hash": s_sha,
@@ -698,7 +702,7 @@ class KnowledgeIndexer:
                             "automatic": automatic,
                             "is_blank": is_blank_ver,
                             "completeness": completeness,
-                            "text": entry.get("text") or "",
+                            "text": page_text,
                             "needs_review": bool(entry.get("needs_review")) or completeness != "complete",
                         }
                 except Exception:  # nosec B112
