@@ -634,10 +634,10 @@ _BARE_PAGE_NUM_LINE_RE = re.compile(
     r"^\s*(?:[-–—|•\[\]]*\s*)?(\d{1,4})(?:\s*[-–—|•\[\]]*)\s*$"
 )
 _RUNNING_HEADER_NUM_FIRST_RE = re.compile(
-    r"^\s*(\d{1,4})\s+([A-ZÀ-Ỹa-zà-ỹ][^\n.!?;=]{1,65})\s*$"
+    r"^\s*(\d{1,4})\s+([A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF][^\n.!?;=]{1,65})\s*$"
 )
 _RUNNING_HEADER_NUM_LAST_RE = re.compile(
-    r"^\s*([A-ZÀ-Ỹa-zà-ỹ][^\n.!?;=]{1,65}?)\s+(\d{1,4})\s*$"
+    r"^\s*([A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF][^\n.!?;=]{1,65}?)\s+(\d{1,4})\s*$"
 )
 _SINGLE_LETTER_HEADER_RE = re.compile(r"^\s*[A-Z]\s*$")
 _MATH_OR_LIST_PREV_RE = re.compile(r"(?:[,=:+\-*/([{\d]|\b(?:is|are|equals|là|bằng))\s*$", re.IGNORECASE)

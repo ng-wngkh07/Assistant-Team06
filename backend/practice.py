@@ -4222,7 +4222,7 @@ class IdleBankSeeder:
         try:
             if callable(getattr(self.gpu_coordinator, "should_yield_background", None)) and self.gpu_coordinator.should_yield_background():
                 return True
-        except Exception:
+        except Exception:  # nosec B110
             pass
         try:
             if callable(getattr(self.dialogue_gate, "get_status", None)):

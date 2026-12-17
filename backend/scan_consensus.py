@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-import subprocess
+import subprocess  # nosec B404
 import sys
 import unicodedata
 from pathlib import Path
@@ -64,7 +64,7 @@ def _run_apple_vision_ocr(
         return None
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # nosec B603
             [SWIFT_BIN, str(SWIFT_SCRIPT)],
             input=png,
             capture_output=True,

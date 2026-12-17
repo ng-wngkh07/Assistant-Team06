@@ -90,7 +90,7 @@ def resolve_private_enrichment_dir(base_dir: Optional[Path | str] = None) -> Pat
     for ancestor in raw.parents:
         if ancestor.exists() and ancestor.is_symlink():
             # Allow standard system temp/root symlinks on macOS (/var -> /private/var, /tmp -> /private/tmp)
-            if str(ancestor) not in {"/tmp", "/var"}:
+            if str(ancestor) not in {"/tmp", "/var"}:  # nosec B108
                 resolved_ancestor = ancestor.resolve()
                 if resolved_ancestor == DATA_DIR.resolve():
                     break

@@ -596,7 +596,7 @@ def _safe_text_matches_paragraph(
 # ---------------------------------------------------------------------------
 
 _UNIT_SUFFIX_PAT = r"m²|cm²|km²|m³|cm³|kg|g|km|cm|mm|m|s|ms|phút|giờ|lít|%"
-_VAR_TOKEN_STR = r"[A-Za-z](?:_?\d+)?(?![A-Za-zÀ-ỹ0-9_])"
+_VAR_TOKEN_STR = r"[A-Za-z](?:_?\d+)?(?![A-Za-zÀ-ỹ0-9_])"  # nosec B105
 
 _VAR_ASSIGN_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s,;(\[]))"
@@ -1465,7 +1465,7 @@ _UNIT_CANON: Tuple[Tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"^(?:giờ|hours?|hr|phút|minutes?|min|giây|seconds?|sec|s)$", re.I), "time", "time"),
 )
 
-_UNIT_TOKEN_PATTERN = (
+_UNIT_TOKEN_PATTERN = (  # nosec B105
     r"m²|m\^2|m2|cm²|cm\^2|cm2|dm²|dm\^2|dm2|mm²|mm\^2|mm2|km²|km\^2|km2|"
     r"ft²|ft\^2|ft2|in²|in\^2|in2|yd²|yd\^2|yd2|mi²|mi\^2|mi2|"
     r"m³|m\^3|m3|cm³|cm\^3|cm3|dm³|dm\^3|dm3|mm³|mm\^3|mm3|km³|km\^3|km3|ft³|ft\^3|ft3|"
